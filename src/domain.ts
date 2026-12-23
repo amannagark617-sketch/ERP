@@ -147,7 +147,7 @@ export const fifo = perState((s: AppState): FifoResult => {
   const ev: FifoEvent[] = [];
   s.receipts.forEach(r => r.lines.forEach(l => ev.push({
     key: stockKey(l.itemId, l.brand), date: r.receivedDate, id: lineKey(r.id, l.itemId, l.brand), kind: 'in', qty: l.qty, price: l.price,
-    ref: [r.grnNo, r.invoiceNo].filter(Boolean).join(' · '),
+    ref: [r.grnNo, r.invoiceNo].filter(Boolean).join(' · '), bill: true,
   })));
   s.stock.forEach(m => ev.push(fifoEvent(m)));
   const list = priceList(s);

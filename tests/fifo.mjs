@@ -55,4 +55,15 @@ assert.equal(f4.cost.O1, 20 * 120 + 2 * 120, 'adjustment took the latest purchas
 const f5 = fifo({ ...s2, vendors: [] });
 assert.equal(fifoValue(f5, 'N').unknown, true, 'no purchase and no price list: flagged, never invented');
 assert.equal(fifoPreview(f4, 'N', '', 1).cost, 90); assert.equal(fifoPreview(f4, 'N', '', 5).short, 4);
+// everything on ONE day (the day of going live): opening stock first, then deliveries by GRN, then issues as entered, then returns
+for (const [open, o1, o2] of [['zz', 'b', 'a'], ['aa', 'a', 'b']]) { // whatever the hidden keys look like
+  const d = '2026-03-01', f6 = fifo({
+    stockBase: {}, vendors: [], pos: [], items: [], receipts: [{ ...rc('m2', d, 5, 300), grnNo: 'GRN-0002' }, { ...rc('m9', d, 5, 200), grnNo: 'GRN-0001' }],
+    stock: [
+      { id: o1, date: d, itemId: 'W', brand: '', type: 'OUT', qty: 4, toDept: 'P', note: '' }, { id: o2, date: d, itemId: 'W', brand: '', type: 'OUT', qty: 2, toDept: 'P', note: '' },
+      { id: '0', date: d, itemId: 'W', brand: '', type: 'ADJUST', qty: 2, toDept: 'P', note: 'Returned' }, { id: open, date: d, itemId: 'W', brand: '', type: 'ADJUST', qty: 5, price: 100, note: 'Opening stock' },
+    ],
+  });
+  assert.equal(f6.cost[o1], 400); assert.equal(f6.cost[o2], 100 + 200, 'last opening piece, then GRN-0001'); assert.equal(f6.cost['0'], 300, 'comes back at the cost it went out with');
+}
 console.log('FIFO tests passed');

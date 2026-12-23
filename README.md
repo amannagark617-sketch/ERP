@@ -229,7 +229,7 @@ Scanning only says **which item** it is and counts quantity. Prices are never sc
 - **What can scan:** a USB or Bluetooth barcode scanner (plug in, click the scan box, scan), or the phone / laptop **camera** (*Scan with camera*; the app must be opened on its https:// address and the camera allowed).
 - **Goods in:** Receive goods → *Receive* → scan each piece. Every scan adds 1 to that PO line, never more than what is pending. An item that is not on the PO is refused with a low beep.
 - **Goods out:** Stock → *Issue* → scan everything that leaves, correct quantities if needed, choose the department, **Issue**. All lines are saved together or not at all.
-- **Labels (Admin only):** Stock → *Labels* makes a PDF of QR stickers (A4 sheets, 24 labels of 70 × 37 mm, print at 100%). The label carries the item and brand, not the price.
+- **Labels (Admin only):** Stock → *Labels* makes a PDF of QR stickers (A4 sheets, 24 labels of 70 × 37 mm, print at 100%). The label carries the item and brand, not the price. **1 label for each** fills in a whole group, category or the complete list at once.
 - **Barcodes already on the product:** the Admin adds them once under Items & Prices → Edit → *Edit item details* → *Barcodes* (or in the `Items` tab column **Barcodes**). Several: separate with commas. Only for one brand: `8901234567890=Kurlon`.
 - With the camera, the same code is counted again only after it has been out of view for about 1.5 seconds, so one piece is not counted twice. For large quantities scan once and type the number.
 - If a brand is renamed, print new labels for it.

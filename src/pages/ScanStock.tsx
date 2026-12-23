@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { actions, useAuth, useStore } from '../store';
 import { brandsInStock, fifo, fifoPreview, itemOf, lineName, stockOnHand } from '../domain';
 import { QtyHelp, scanStep } from '../QtyHelp';
+import { categoriesOf, groupsOf } from './Stock';
 import { q6, snapTo } from '../shared/pack';
 import { sameBrand } from '../shared/keys';
 import { allBrands, labelCode, matchScan, resolveScan } from '../scan';
@@ -133,17 +134,29 @@ export function PrintLabels() {
   const { can } = useAuth();
   const [q, setQ] = useState('');
   const [n, setN] = useState<Record<string, number>>({});
+  const [group, setGroup] = useState(''), [cat, setCat] = useState(''), [stocked, setStocked] = useState(false);
   const [busy, setBusy] = useState(false);
   if (!can('master.manage')) return null; // only the Admin makes QR labels
   const all = s.items.filter(i => i.active).flatMap(i => { const bs = allBrands(s, i.id); return (bs.length ? bs : ['']).map(brand => ({ itemId: i.id, brand, code: labelCode(i.id, brand) })); });
-  const list = all.filter(p => !q || `${lineName(s, p)} ${itemOf(s, p.itemId)?.code ?? ''}`.toLowerCase().includes(q.toLowerCase()));
+  const list = all.filter(p => {
+    const i = itemOf(s, p.itemId)!;
+    return (!q || `${lineName(s, p)} ${i.code ?? ''}`.toLowerCase().includes(q.toLowerCase())) && (!group || i.group === group) && (!cat || i.category === cat) && (!stocked || stockOnHand(s, p.itemId, p.brand) > 0);
+  });
   const chosen = all.filter(p => n[p.code] > 0);
   const total = chosen.reduce((a, p) => a + n[p.code], 0);
   return (
     <Card title="Print scan labels">
       {all.length === 0 ? <Empty>No items yet.</Empty> : (
         <>
-          <div className="toolbar"><SearchBox value={q} onChange={setQ} placeholder="Search items" /></div>
+          <div className="toolbar"><SearchBox value={q} onChange={setQ} placeholder="Search items" />
+            {groupsOf(s).length > 1 && <select aria-label="Group" value={group} onChange={e => { setGroup(e.target.value); setCat(''); }}><option value="">All groups</option>{groupsOf(s).filter(Boolean).map(g => <option key={g}>{g}</option>)}</select>}
+            <select aria-label="Category" value={cat} onChange={e => setCat(e.target.value)}><option value="">All categories</option>{categoriesOf(s, group).map(c => <option key={c}>{c}</option>)}</select>
+            <label className="check"><input type="checkbox" checked={stocked} onChange={e => setStocked(e.target.checked)} /> Only items in stock</label>
+          </div>
+          <div className="row" style={{ marginBottom: 12 }}>
+            <button className="btn" disabled={!list.length} onClick={() => setN({ ...n, ...Object.fromEntries(list.filter(p => !n[p.code]).map(p => [p.code, 1])) })}>1 label for each ({list.length})</button>
+            {total > 0 && <button className="btn" onClick={() => setN({})}>Clear</button>}
+          </div>
           <Table><table>
             <thead><tr><th>Item</th><th className="r">In stock</th><th>How many labels</th></tr></thead>
             <tbody>{list.slice(0, 50).map(p => (

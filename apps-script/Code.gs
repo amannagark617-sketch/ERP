@@ -468,8 +468,10 @@ var Core = (() => {
     price: x.price || 0,
     auto: x.type === "ADJUST" && !x.price,
     back: x.type === "ADJUST" && !!x.toDept,
-    ref: x.grnNo || x.note || ""
+    ref: x.grnNo || x.note || "",
+    bill: x.type === "IN"
   });
+  var rank = (e) => e.kind === "out" ? 3 : e.back ? 4 : e.bill ? 2 : e.auto ? 1 : 0;
   function runFifo(events, listPrice, base = {}) {
     var _a, _b;
     const batches = {}, cost = {}, last = {}, lastOut = {};
@@ -480,7 +482,7 @@ var Core = (() => {
       if (x.last) last[k] = x.last;
       if (x.owed) debts[k] = [{ qty: x.owed }];
     });
-    const ev = events.slice().sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.kind !== b.kind ? a.kind === "in" ? -1 : 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const ev = events.slice().sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : rank(a) !== rank(b) ? rank(a) - rank(b) : a.bill && a.ref !== b.ref ? a.ref < b.ref ? -1 : 1 : 0);
     for (const e of ev) {
       if (!e.qty) continue;
       const q = batches[e.key] || (batches[e.key] = []);

@@ -6,6 +6,7 @@ export interface FifoEvent {
   /** item|brand */ key: string; date: string; id: string; kind: 'in' | 'out'; qty: number; price: number; ref: string;
   /** stock added without a price: it gets the latest purchase price, else the price list */ auto?: boolean;
   /** goods that came back from production: they return at the cost they went out with */ back?: boolean;
+  /** received against a PO (ref = its GRN number) */ bill?: boolean;
 }
 export interface FifoBatch { date: string; ref: string; qty: number; remaining: number; price: number; unknownCost?: boolean }
 /** What is left of the years that are not loaded. `owed` = more went out than had come in; `moved` = last movement. */
@@ -17,8 +18,11 @@ const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 /** One stock row as a FIFO event. */
 export const fifoEvent = (x: any): FifoEvent => ({
   key: stockKey(x.itemId, x.brand), date: x.date, id: x.id, kind: x.type === 'IN' || (x.type === 'ADJUST' && x.qty > 0) ? 'in' : 'out', qty: Math.abs(x.qty),
-  price: x.price || 0, auto: x.type === 'ADJUST' && !x.price, back: x.type === 'ADJUST' && !!x.toDept, ref: x.grnNo || x.note || '',
+  price: x.price || 0, auto: x.type === 'ADJUST' && !x.price, back: x.type === 'ADJUST' && !!x.toDept, ref: x.grnNo || x.note || '', bill: x.type === 'IN',
 });
+
+/** Within one day: what was already in the store, then deliveries (in GRN order), then issues, then what came back from production. */
+const rank = (e: FifoEvent) => (e.kind === 'out' ? 3 : e.back ? 4 : e.bill ? 2 : e.auto ? 1 : 0);
 
 export function runFifo(events: FifoEvent[], listPrice: (key: string) => number | undefined, base: Record<string, FifoBase> = {}): FifoRun {
   const batches: Record<string, FifoBatch[]> = {}, cost: Record<string, number> = {}, last: Record<string, number> = {}, lastOut: Record<string, number> = {};
@@ -30,7 +34,7 @@ export function runFifo(events: FifoEvent[], listPrice: (key: string) => number 
     if (x.last) last[k] = x.last;
     if (x.owed) debts[k] = [{ qty: x.owed }];
   });
-  const ev = events.slice().sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.kind !== b.kind ? (a.kind === 'in' ? -1 : 1) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const ev = events.slice().sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : rank(a) !== rank(b) ? rank(a) - rank(b) : a.bill && a.ref !== b.ref ? (a.ref < b.ref ? -1 : 1) : 0)); // else: in the order they were entered
   for (const e of ev) {
     if (!e.qty) continue;
     const q = batches[e.key] || (batches[e.key] = []);
