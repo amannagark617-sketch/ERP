@@ -23,6 +23,9 @@ export function createMemHost(persist?: Persist, now: () => string = () => new D
     read(name) { const s = db.sheets[name]; return s ? s.rows.map((r, i) => ({ ...r, __row: i + 2 })) : []; },
     append(name, row) { const s = sheet(name); s.rows.push({ ...row }); save(); return s.rows.length + 1; },
     update(name, idx, row) { const s = sheet(name); s.rows[idx - 2] = { ...s.rows[idx - 2], ...row }; save(); },
+    dress() { /* looks only */ },
+    appendMany(name, rows) { const s = sheet(name); const first = s.rows.length + 2; rows.forEach(r => s.rows.push({ ...r })); save(); return first; },
+    updateMany(name, rows) { const s = sheet(name); rows.forEach(({ idx, row }) => { s.rows[idx - 2] = { ...s.rows[idx - 2], ...row }; }); save(); },
     remove(name, idx) { sheet(name).rows.splice(idx - 2, 1); save(); },
     renameHeader(name, from, to) {
       const s = db.sheets[name];

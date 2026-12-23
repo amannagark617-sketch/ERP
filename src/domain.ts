@@ -3,8 +3,10 @@ import { round2, today } from './utils';
 import { cfg } from './config';
 import { routeFor } from './shared/approval';
 import { normBrand, sameBrand, stockKey } from './shared/keys';
+import { q6 } from './shared/pack';
 import { showDate } from './shared/dates';
 import { itemTaxRate } from './shared/tax';
+import { levelOf, perState, stockIndex, suggestOrder } from './levels';
 
 export const poValue = (po: PurchaseOrder) => round2(po.lines.reduce((s, l) => s + l.qty * l.price, 0));
 /** Approvers needed for this PO value, from the Roles tab ("Approves POs above Rs"). */
@@ -12,7 +14,8 @@ export const approvalRoute = (po: { lines: { qty: number; price: number }[] }) =
   routeFor(cfg.approvers, round2(po.lines.reduce((s, l) => s + l.qty * l.price, 0)));
 
 export const vendorOf = (s: AppState, id: string): Vendor | undefined => s.vendors.find(v => v.id === id);
-export const itemOf = (s: AppState, id: string): Item | undefined => s.items.find(i => i.id === id);
+const itemIndex = perState(s => new Map(s.items.map(i => [i.id, i])));
+export const itemOf = (s: AppState, id: string): Item | undefined => itemIndex(s).get(id);
 export const itemName = (s: AppState, id: string) => itemOf(s, id)?.name ?? id;
 export const poOf = (s: AppState, id: string) => s.pos.find(p => p.id === id);
 
@@ -22,12 +25,12 @@ export const receiptsOf = invoicesOf;
 /** A PO line is an item in one brand. */
 export const sameLine = (a: { itemId: string; brand?: string }, b: { itemId: string; brand?: string }) => a.itemId === b.itemId && sameBrand(a.brand, b.brand);
 export const receivedQty = (s: AppState, poId: string, itemId: string, brand?: string) =>
-  invoicesOf(s, poId).reduce((q, r) => q + r.lines.filter(l => sameLine(l, { itemId, brand })).reduce((a, l) => a + l.qty, 0), 0);
+  q6(invoicesOf(s, poId).reduce((q, r) => q + r.lines.filter(l => sameLine(l, { itemId, brand })).reduce((a, l) => a + l.qty, 0), 0));
 export const pendingQty = (s: AppState, po: PurchaseOrder, line: { itemId: string; brand?: string }) => {
   const l = po.lines.find(x => sameLine(x, line));
-  return Math.max(0, (l?.qty ?? 0) - receivedQty(s, po.id, line.itemId, line.brand));
+  return Math.max(0, q6((l?.qty ?? 0) - receivedQty(s, po.id, line.itemId, line.brand)));
 };
-export const totalPending = (s: AppState, po: PurchaseOrder) => po.lines.reduce((a, l) => a + pendingQty(s, po, l), 0);
+export const totalPending = (s: AppState, po: PurchaseOrder) => q6(po.lines.reduce((a, l) => a + pendingQty(s, po, l), 0));
 /** "Foam sheet 40D (Kurlon)" */
 export const lineName = (s: AppState, l: { itemId: string; brand?: string }) => itemName(s, l.itemId) + (normBrand(l.brand) ? ` (${normBrand(l.brand)})` : '');
 
@@ -77,28 +80,16 @@ export function computeReceipt(lines: { qty: number; price: number; taxRate: num
 // ---------------------------------------------------------------- stock
 /** Stock on hand of an item. With a brand: that brand only. Without: the total of all brands. */
 export function stockOnHand(s: AppState, itemId: string, brand?: string): number {
-  const match = (l: { itemId: string; brand?: string }) => l.itemId === itemId && (brand === undefined || sameBrand(l.brand, brand));
-  const base = Object.entries(s.stockBase).filter(([k]) => (brand === undefined ? k.startsWith(itemId + '|') : k === stockKey(itemId, brand))).reduce((a, [, v]) => a + v, 0);
-  const ins = s.receipts.reduce((a, r) => a + r.lines.filter(match).reduce((b, l) => b + l.qty, 0), 0);
-  const moves = s.stock.filter(match).reduce((a, m) => a + (m.type === 'OUT' ? -m.qty : m.qty), 0);
-  return round2(base + ins + moves);
+  const ix = stockIndex(s);
+  return (brand === undefined ? ix.total.get(itemId) : ix.pos.get(stockKey(itemId, brand))) ?? 0;
 }
-export const isLowStock = (s: AppState, item: Item) => item.minStock > 0 && stockOnHand(s, item.id) <= item.minStock;
+/** Needs ordering: at or under its minimum, or under a third of its maximum level. */
+export const isLowStock = (s: AppState, item: Item) => { const b = levelOf(s, item).band; return b === 'low' || b === 'out'; };
 
 /** Every brand an item has stock history in (blank brand = '' when unbranded stock exists), with proper capitalisation. */
 export function brandsInStock(s: AppState, itemId: string): string[] {
-  // Proper spelling: from anything that carries the brand as typed (price lists, PO lines, receipts, movements)
-  const proper = new Map<string, string>();
-  const note = (b?: string) => { const n = normBrand(b); if (n && !proper.has(n.toLowerCase())) proper.set(n.toLowerCase(), n); };
-  s.vendors.forEach(v => v.items.forEach(i => { if (i.itemId === itemId) note(i.brand); }));
-  s.pos.forEach(p => p.lines.forEach(l => { if (l.itemId === itemId) note(l.brand); }));
-  s.receipts.forEach(r => r.lines.forEach(l => { if (l.itemId === itemId) note(l.brand); }));
-  s.stock.forEach(m => { if (m.itemId === itemId) note(m.brand); });
-  const keys = new Set<string>();
-  Object.keys(s.stockBase).forEach(k => { if (k.startsWith(itemId + '|')) keys.add(k.slice(itemId.length + 1)); });
-  s.receipts.forEach(r => r.lines.forEach(l => { if (l.itemId === itemId) keys.add(normBrand(l.brand).toLowerCase()); }));
-  s.stock.forEach(m => { if (m.itemId === itemId) keys.add(normBrand(m.brand).toLowerCase()); });
-  return [...keys].map(k => proper.get(k) ?? k).sort((x, y) => x.localeCompare(y));
+  const ix = stockIndex(s);
+  return (ix.keys.get(itemId) ?? []).map(k => ix.spelling.get(k) ?? k.slice(itemId.length + 1)).sort((x, y) => x.localeCompare(y));
 }
 
 /** Brands the vendors list for an item (for suggestions when typing a brand). */
@@ -149,7 +140,7 @@ function listPrice(s: AppState, itemId: string, brand: string): number | undefin
  * Nobody types a price: purchases carry the PO price; stock added by adjustment is priced at the latest purchase price
  * (else the price list) automatically; issues take whatever the oldest batches cost.
  */
-export function fifo(s: AppState): FifoResult {
+export const fifo = perState((s: AppState): FifoResult => {
   type Ev = { date: string; order: number; key: string; seq: string; kind: 'in' | 'out'; qty: number; price: number; ref: string; id?: string; auto?: boolean; itemId: string; brand: string };
   const ev: Ev[] = [];
   s.receipts.forEach(r => r.lines.forEach(l => ev.push({
@@ -181,12 +172,12 @@ export function fifo(s: AppState): FifoResult {
     for (const b of q) {
       if (need <= 0) break;
       const take = Math.min(b.remaining, need);
-      b.remaining = round2(b.remaining - take); need = round2(need - take); c += take * b.price;
+      b.remaining = q6(b.remaining - take); need = q6(need - take); c += take * b.price;
     }
     cost[e.id!] = round2(c);
   }
   return { batches, cost };
-}
+});
 
 /** What issuing `qty` right now would take from the oldest batches (read-only preview; nothing is changed). */
 export function fifoPreview(f: FifoResult, itemId: string, brand: string, qty: number): { parts: { qty: number; price: number; ref: string }[]; cost: number; short: number } {
@@ -196,20 +187,27 @@ export function fifoPreview(f: FifoResult, itemId: string, brand: string, qty: n
     if (need <= 0) break;
     const take = Math.min(b.remaining, need);
     if (take <= 0) continue;
-    parts.push({ qty: take, price: b.price, ref: b.ref || (b.date ? fmtShort(b.date) : '') }); cost += take * b.price; need = round2(need - take);
+    parts.push({ qty: take, price: b.price, ref: b.ref || (b.date ? fmtShort(b.date) : '') }); cost += take * b.price; need = q6(need - take);
   }
   return { parts, cost: round2(cost), short: need };
 }
 const fmtShort = (d: string) => showDate(d);
 
+const keyCache = new WeakMap<FifoResult, Map<string, string[]>>();
+/** item|brand keys of one item that have batches. */
+export function fifoKeys(f: FifoResult, itemId: string): string[] {
+  let m = keyCache.get(f);
+  if (!m) { m = new Map(); for (const k of Object.keys(f.batches)) { const id = k.slice(0, k.indexOf('|')); const l = m.get(id); if (l) l.push(k); else m.set(id, [k]); } keyCache.set(f, m); }
+  return m.get(itemId) ?? [];
+}
+
 /** FIFO value of what is on the shelf for one item (all brands, or one brand). */
 export function fifoValue(f: FifoResult, itemId: string, brand?: string): { qty: number; value: number; unknown: boolean } {
   let qty = 0, value = 0, unknown = false;
-  for (const [k, bs] of Object.entries(f.batches)) {
-    if (brand === undefined ? !k.startsWith(itemId + '|') : k !== stockKey(itemId, brand)) continue;
-    for (const b of bs) { qty += b.remaining; value += b.remaining * b.price; if (b.unknownCost && b.remaining > 0) unknown = true; }
+  for (const k of brand === undefined ? fifoKeys(f, itemId) : [stockKey(itemId, brand)]) {
+    for (const b of f.batches[k] ?? []) { qty += b.remaining; value += b.remaining * b.price; if (b.unknownCost && b.remaining > 0) unknown = true; }
   }
-  return { qty: round2(qty), value: round2(value), unknown };
+  return { qty: q6(qty), value: round2(value), unknown };
 }
 
 // ---------------------------------------------------------------- pending from vendors / payment status
@@ -238,11 +236,26 @@ export function vendorAccount(s: AppState, vendorId: string) {
   };
 }
 
+const orderIndex = perState(s => {
+  const m = new Map<string, number>();
+  s.pos.filter(p => isOpenPO(s, p)).forEach(p => p.lines.forEach(l => {
+    const q = pendingQty(s, p, l), k = stockKey(l.itemId, l.brand);
+    m.set(k, (m.get(k) ?? 0) + q); m.set(l.itemId, (m.get(l.itemId) ?? 0) + q);
+  }));
+  return m;
+});
 /** Quantity ordered on open POs and not yet received (item, optionally one brand). */
-export function onOrder(s: AppState, itemId: string, brand?: string): number {
-  return round2(s.pos.filter(p => isOpenPO(s, p)).reduce((a, p) =>
-    a + p.lines.filter(l => l.itemId === itemId && (brand === undefined || sameBrand(l.brand, brand!))).reduce((b, l) => b + pendingQty(s, p, l), 0), 0));
-}
+export const onOrder = (s: AppState, itemId: string, brand?: string): number => q6(orderIndex(s).get(brand === undefined ? itemId : stockKey(itemId, brand)) ?? 0);
+
+const plannedIndex = perState(s => {
+  const m = new Map<string, number>();
+  s.pos.filter(p => p.status === 'Draft' || p.status === 'Approved' || p.status.startsWith('Pending')).forEach(p => p.lines.forEach(l => m.set(l.itemId, (m.get(l.itemId) ?? 0) + pendingQty(s, p, l))));
+  return m;
+});
+/** Quantity on POs that are written but not sent yet, so nobody orders the same thing twice. */
+export const planned = (s: AppState, itemId: string): number => q6(plannedIndex(s).get(itemId) ?? 0);
+/** What to order now, less everything already on a PO. */
+export const orderNow = (s: AppState, item: Item) => suggestOrder(s, item, onOrder(s, item.id) + planned(s, item.id));
 
 /** Tax % of an item (set by the Admin in the Items tab; blank = standard rate). */
 export const itemTax = (s: AppState, itemId: string) => itemTaxRate(itemOf(s, itemId)?.tax, cfg.taxRates);

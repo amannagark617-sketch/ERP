@@ -8,13 +8,14 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "build:server": "node scripts/build-server.mjs",
-    "test": "node tests/run.mjs && node tests/gas.mjs && node tests/fifo.mjs && node tests/dates.mjs && node tests/scan.mjs"
+    "test": "node tests/run.mjs && node tests/gas.mjs && node tests/fifo.mjs && node tests/dates.mjs && node tests/scan.mjs && node tests/levels.mjs"
   },
   "dependencies": {
     "@zxing/browser": "^0.2.1",
     "@zxing/library": "^0.23.0",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.8",
+    "lucide-react": "^1.96.0",
     "qrcode-generator": "^2.0.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

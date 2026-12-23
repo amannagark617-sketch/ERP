@@ -1,19 +1,26 @@
 import { useState } from 'react';
 import { actions, useAuth, useStore } from '../store';
-import { approvalRoute, itemOf, offersFor, poValue, vendorOf } from '../domain';
-import { Card, DateInput, Field, go, run } from '../ui';
+import { approvalRoute, itemOf, offersFor, orderNow, poValue, vendorOf } from '../domain';
+import { Card, DateInput, Field, PageHead, SearchBox, go, run, Table } from '../ui';
 import { addDays, inr, today } from '../utils';
 import { PoLine } from '../types';
+import { QtyHelp } from '../QtyHelp';
+import { otherUnit, parsePack } from '../shared/pack';
 import { sameBrand, stockKey } from '../shared/keys';
 
-export default function PoForm({ id }: { id?: string }) {
+export default function PoForm({ id, vendor: startVendor }: { id?: string; vendor?: string }) {
   const s = useStore();
   const { can } = useAuth();
   const existing = id ? s.pos.find(p => p.id === id) : undefined;
-  const [vendorId, setVendorId] = useState(existing?.vendorId ?? '');
+  const [vendorId, setVendorId] = useState(existing?.vendorId ?? (s.vendors.some(v => v.id === startVendor && v.active) ? startVendor! : ''));
   const [qty, setQty] = useState<Record<string, number>>(
-    Object.fromEntries((existing?.lines ?? []).map(l => [stockKey(l.itemId, l.brand), l.qty])),
+    // coming from Stock → To order: the low items this vendor sells cheapest are filled in already
+    () => (existing || !startVendor ? Object.fromEntries((existing?.lines ?? []).map(l => [stockKey(l.itemId, l.brand), l.qty])) : Object.fromEntries(s.items.filter(i => i.active).flatMap(i => {
+      const best = offersFor(s, i.id).filter(o => o.vendor.active)[0], n = best?.vendor.id === startVendor ? orderNow(s, i) : 0;
+      return n > 0 ? [[stockKey(i.id, best.brand), n]] : [];
+    }))),
   );
+  const [q, setQ] = useState('');
   const [terms, setTerms] = useState(existing?.terms ?? '');
   const [adv, setAdv] = useState(existing?.advanceRequired ?? false);
   const [advAmt, setAdvAmt] = useState(existing?.advanceAmount ?? 0);
@@ -33,7 +40,7 @@ export default function PoForm({ id }: { id?: string }) {
 
   return (
     <>
-      <h2>{existing ? `Edit ${existing.poNo}` : 'New Purchase Order'}</h2>
+      <PageHead title={existing ? `Edit ${existing.poNo}` : 'New purchase order'} />
       {existing?.status === 'Rejected' && <div className="warn">Not approved. You can edit the quantity and resubmit. If the price needs to change, take it up with the Admin.</div>}
       <Card title="Vendor & delivery">
         <div className="form2">
@@ -47,11 +54,11 @@ export default function PoForm({ id }: { id?: string }) {
         </div>
         {vendor && <p className="mut">Contact: {vendor.contact} · {vendor.email} · WhatsApp {vendor.whatsapp} · Terms {vendor.paymentTermsDays} days{vendor.msme ? ` · MSME ${vendor.msmeType} (${vendor.udyamNo || 'Udyam no. missing'})` : ''}</p>}
       </Card>
-      <Card title="Items (price comes from the vendor's price list and cannot be edited)">
+      <Card title="Items" actions={vendor && vendor.items.length > 8 ? <SearchBox value={q} onChange={setQ} placeholder="Search items" /> : undefined}>
         {!vendor ? <p className="empty">Select a vendor to see its items and prices.</p> : (
-          <div className="tablewrap"><table>
-            <thead><tr><th>Item</th><th>Brand</th><th className="r">Price</th><th>Cheaper elsewhere? (same brand)</th><th className="r">Quantity</th><th className="r">Amount</th></tr></thead>
-            <tbody>{vendor.items.filter(vi => itemOf(s, vi.itemId)?.active !== false).map(vi => {
+          <Table><table>
+            <thead><tr><th>Item</th><th>Brand</th><th className="r">Price</th><th>Cheaper elsewhere</th><th className="r">Quantity</th><th className="r">Amount</th></tr></thead>
+            <tbody>{vendor.items.filter(vi => itemOf(s, vi.itemId)?.active !== false && (!q || (itemOf(s, vi.itemId)?.name ?? '').toLowerCase().includes(q.toLowerCase()) || qty[stockKey(vi.itemId, vi.brand)] > 0)).map(vi => {
               const cheaper = offersFor(s, vi.itemId).find(o => o.vendor.id !== vendor.id && sameBrand(o.brand, vi.brand) && o.price < vi.price);
               const k = stockKey(vi.itemId, vi.brand);
               return (
@@ -60,14 +67,14 @@ export default function PoForm({ id }: { id?: string }) {
                 <td>{vi.brand || <span className="mut">—</span>}</td>
                 <td className="r">{inr(vi.price)}</td>
                 <td className="mut">{cheaper ? <span className="bad">{inr(cheaper.price)} at {cheaper.vendor.name}</span> : '—'}</td>
-                <td className="r"><input type="number" min={0} style={{ width: 90 }} value={qty[k] ?? ''} onChange={e => setQty({ ...qty, [k]: +e.target.value })} /></td>
+                <td className="r"><input className="n" type="number" min={0} step="any" inputMode="decimal" aria-label={`Quantity ${itemOf(s, vi.itemId)?.name}`} value={qty[k] ?? ''} onChange={e => setQty({ ...qty, [k]: +e.target.value })} /> <QtyHelp item={itemOf(s, vi.itemId)} onQty={q => setQty({ ...qty, [k]: q })} />{qty[k] > 0 && <div className="mut small">{otherUnit(parsePack(itemOf(s, vi.itemId)?.pack, itemOf(s, vi.itemId)?.unit ?? ''), qty[k])}</div>}</td>
                 <td className="r">{inr((qty[k] || 0) * vi.price)}</td>
               </tr>
             );})}
             <tr className="tot"><td colSpan={5} className="r">PO value (before tax)</td><td className="r">{inr(total)}</td></tr></tbody>
-          </table></div>
+          </table></Table>
         )}
-        {total > 0 && <p className="mut">Approval route: {approvalRoute({ lines }).join(' → ') || 'none (auto-approved)'} <span className="mut">(from the Roles tab)</span></p>}
+        {total > 0 && <p className="mut">Goes to: {approvalRoute({ lines }).join(' → ') || 'no approval needed'}</p>}
       </Card>
       <Card title="Terms & advance">
         <Field label="Terms and conditions"><textarea value={terms} onChange={e => setTerms(e.target.value)} /></Field>
@@ -78,8 +85,9 @@ export default function PoForm({ id }: { id?: string }) {
           {adv && <Field label="Advance amount (Rs)"><input type="number" min={0} value={advAmt} onChange={e => setAdvAmt(+e.target.value)} /></Field>}
         </div>
       </Card>
-      <div className="row">
-        <button className="btn primary" onClick={() => save(true)}>Submit for approval</button>
+      <div className="savebar">
+        <span>{lines.length} item{lines.length === 1 ? '' : 's'} · <b>{inr(total)}</b></span>
+        <button className="btn primary end" onClick={() => save(true)}>Submit for approval</button>
         <button className="btn" onClick={() => save(false)}>Save as draft</button>
         <button className="btn" onClick={() => go(existing ? `/pos/${existing.id}` : '/pos')}>Cancel</button>
       </div>

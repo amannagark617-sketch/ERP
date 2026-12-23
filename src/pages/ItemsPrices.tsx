@@ -1,9 +1,12 @@
-import { useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
+import { Plus, Upload } from 'lucide-react';
 import { actions, useAuth, useStore } from '../store';
 import { cheapestPerBrand, knownBrands, offersFor, lineName, poOf, vendorOf } from '../domain';
 import { normBrand, sameBrand } from '../shared/keys';
-import { Badge, Card, Empty, Field, Link, run } from '../ui';
-import { inr } from '../utils';
+import { Badge, Card, DateInput, Empty, Field, Link, PageHead, SearchBox, Stat, Table, run, sure, toast } from '../ui';
+import { openingValue, planImport } from '../importItems';
+import { categoriesOf, groupsOf, matches } from './Stock';
+import { inr, today } from '../utils';
 import { Item } from '../types';
 import Scanner from '../Scanner';
 import { parseBarcodes } from '../scan';
@@ -15,80 +18,112 @@ export default function ItemsPrices() {
   const ho = can('master.manage');
   const [q, setQ] = useState('');
   const [open, setOpen] = useState<string>();
+  const [group, setGroup] = useState(''), [cat, setCat] = useState(''), [limit, setLimit] = useState(50), [importing, setImporting] = useState(false);
   const [adding, setAdding] = useState(false);
   const [showInactive, setShowInactive] = useState(false);
-  const list = s.items.filter(i => (showInactive || i.active) && (!q || `${i.name} ${i.category}`.toLowerCase().includes(q.toLowerCase())));
+  const list = s.items.filter(i => (showInactive || i.active) && (!q || matches(i, q)) && (!group || i.group === group) && (!cat || i.category === cat));
   const queries = s.pos.flatMap(p => p.lines.filter(l => l.queryStatus === 'Open').map(l => ({ po: p, line: l })));
 
   return (
     <>
-      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 14 }}>
-        <h2 style={{ margin: 0 }}>Items &amp; Prices</h2>
-        {ho && <button className="btn primary" onClick={() => setAdding(true)}>+ New item</button>}
-      </div>
-      <div className="note">One row per item. The vendors who sell it are listed <b>cheapest first</b>. A PO always uses the price of the vendor it is raised on.</div>
-
+      <PageHead title="Items & prices">{ho && <><button className="btn" onClick={() => setImporting(!importing)}><Upload size={17} />Import from Excel</button><button className="btn primary" onClick={() => setAdding(true)}><Plus size={18} />New item</button></>}</PageHead>
+      {importing && <ImportItems onClose={() => setImporting(false)} />}
       {ho && queries.length > 0 && (
         <Card title={`Price queries from Inventory / Purchase (${queries.length})`}>
-          <table><tbody>{queries.map(({ po, line }) => (
+          <Table><table><tbody>{queries.map(({ po, line }) => (
             <tr key={po.id + line.itemId + line.brand}><td><Link to={`/pos/${po.id}`}>{po.poNo}</Link></td><td>{lineName(s, line)}</td><td>PO price {inr(line.price)}</td><td>{line.queryNote}</td>
               <td className="mut">{line.queryBy}</td><td className="r"><button className="btn sm" onClick={() => run(() => actions.resolveQuery(po.id, line))}>Mark resolved</button></td></tr>
-          ))}</tbody></table>
+          ))}</tbody></table></Table>
           <p className="mut">Update the vendor's price below if the new price is agreed; open POs keep the price they were raised with.</p>
         </Card>
       )}
 
       {adding && <ItemEditor item={{ name: '', unit: 'pcs', category: '', minStock: 0, active: true }} onClose={() => setAdding(false)} />}
 
-      <div className="row" style={{ marginBottom: 12 }}>
-        <input placeholder="Search items…" value={q} onChange={e => setQ(e.target.value)} style={{ minWidth: 260 }} />
-        <label className="row"><input type="checkbox" checked={showInactive} onChange={e => setShowInactive(e.target.checked)} /> show archived</label>
-      </div>
       <Card>
-        {list.length === 0 ? <Empty>{s.items.length === 0 ? 'No items yet. Add your first item.' : 'No items found.'}</Empty> : (
-          <div className="tablewrap"><table>
-            <thead><tr><th>Item</th><th>Unit</th><th>Vendors &amp; prices (cheapest first)</th><th></th></tr></thead>
-            <tbody>{list.map(i => {
+        <div className="toolbar">
+          <SearchBox value={q} onChange={v => { setQ(v); setLimit(50); }} placeholder="Search name or code" />
+          {groupsOf(s).length > 1 && <select aria-label="Group" value={group} onChange={e => { setGroup(e.target.value); setCat(''); }}><option value="">All groups</option>{groupsOf(s).filter(Boolean).map(g => <option key={g}>{g}</option>)}</select>}
+          <select aria-label="Category" value={cat} onChange={e => setCat(e.target.value)}><option value="">All categories</option>{categoriesOf(s, group).map(c => <option key={c}>{c}</option>)}</select>
+          <label className="check"><input type="checkbox" checked={showInactive} onChange={e => setShowInactive(e.target.checked)} /> Archived too</label>
+        </div>
+        {list.length === 0 ? <Empty>{s.items.length === 0 ? 'No items yet. Add one, or import your Excel list.' : 'No items found.'}</Empty> : (
+          <Table><table>
+            <thead><tr><th>Item</th><th>Unit</th><th>Vendors, cheapest first</th>{ho && <th></th>}</tr></thead>
+            <tbody>{list.slice(0, limit).map(i => {
               const offers = offersFor(s, i.id);
               const best = cheapestPerBrand(offers);
-              const brands = new Set(offers.map(o => o.brand.toLowerCase()));
               return (
-                <tr key={i.id} style={{ verticalAlign: 'top' }}>
-                  <td><b>{i.name}</b> {!i.active && <Badge>Rejected</Badge>}<div className="mut" style={{ fontSize: 12 }}>{i.category}{i.minStock ? ` · min stock ${i.minStock}` : ''}</div></td>
+                <Fragment key={i.id}><tr>
+                  <td><b>{i.name}</b> {!i.active && <Badge>Archived</Badge>}<div className="mut small">{[i.code, i.group, i.category].filter(Boolean).join(' · ')}</div></td>
                   <td>{i.unit}</td>
-                  <td>
-                    {offers.length === 0 ? <span className="mut">No vendor yet</span> : offers.map(o => {
-                      const star = best.get(o.brand.toLowerCase()) === o && offers.filter(x => sameBrand(x.brand, o.brand)).length > 1;
-                      return (
-                        <div key={o.vendor.id + '|' + o.brand}>{star ? '★ ' : ''}<b>{inr(o.price)}</b> · {o.vendor.name}
-                          {o.brand ? <span className="brandtag">{o.brand}</span> : brands.size > 1 ? <span className="mut"> (no brand)</span> : null}
-                          {star && <span className="ok"> cheapest{brands.size > 1 ? ' for this brand' : ''}</span>}</div>
-                      );
-                    })}
-                    {open === i.id && ho && <PriceEditor item={i} />}
-                  </td>
-                  <td className="r">{ho && <button className="btn sm" onClick={() => setOpen(open === i.id ? undefined : i.id)}>{open === i.id ? 'Close' : 'Edit'}</button>}</td>
+                  <td>{offers.length === 0 ? <span className="mut">No vendor yet</span> : <div>{offers.map(o => {
+                    const star = best.get(o.brand.toLowerCase()) === o && offers.filter(x => sameBrand(x.brand, o.brand)).length > 1;
+                    return <div key={o.vendor.id + '|' + o.brand}><b>{inr(o.price)}</b> {o.vendor.name}{o.brand && <span className="brandtag">{o.brand}</span>}{star && <span className="ok"> cheapest</span>}</div>;
+                  })}</div>}</td>
+                  {ho && <td className="r"><button className="btn sm" aria-expanded={open === i.id} onClick={() => setOpen(open === i.id ? undefined : i.id)}>{open === i.id ? 'Close' : 'Edit'}</button></td>}
                 </tr>
+                {open === i.id && ho && <tr className="detail"><td colSpan={4} className="wide"><PriceEditor item={i} /></td></tr>}</Fragment>
               );
             })}</tbody>
-          </table></div>
+          </table></Table>
         )}
+        {list.length > limit && <button className="btn" onClick={() => setLimit(limit + 100)}>Show more ({list.length - limit} left)</button>}
       </Card>
     </>
   );
 }
 
-function ItemEditor({ item, onClose }: { item: Partial<Item> & { name: string }; onClose: () => void }) {
+/** Paste or upload an item list: shows what would happen first, then saves items, levels and opening stock in one go. */
+function ImportItems({ onClose }: { onClose: () => void }) {
+  const s = useStore();
+  const { can } = useAuth();
+  const [text, setText] = useState(''), [busy, setBusy] = useState(''), [date, setDate] = useState(today()), [all, setAll] = useState(false);
+  const plan = useMemo(() => (text.trim() ? planImport(s, text) : null), [s, text]);
+  const work = plan ? plan.add.length + plan.change.length + plan.opening.length : 0;
+  const save = async () => {
+    setBusy('Saving…');
+    if (await run(() => actions.importItems(plan!, date, setBusy), 'Items imported')) onClose();
+    setBusy('');
+  };
+  return (
+    <Card title="Import from Excel" actions={<button className="btn sm" disabled={!!busy} onClick={onClose}>Close</button>}>
+      <p className="mut" style={{ marginTop: 0 }}>Choose a CSV file, or copy the rows in Excel with their headings and paste them. Items you already have are updated, never doubled.</p>
+      <div className="form2">
+        <Field label="CSV file"><input type="file" accept=".csv,.txt,.tsv,text/csv" onChange={async e => { const f = e.target.files?.[0]; if (!f) return; if (/\.xlsx?$/i.test(f.name)) { toast('Save the sheet as CSV first: File → Download → Comma separated values', true); return; } setText(await f.text()); }} /></Field>
+        <Field label="Stock counted on"><DateInput value={date} onChange={setDate} /></Field>
+      </div>
+      <Field label="Or paste here" hint="Columns: Item Name, Item Code, Group, Category, Unit, Pack Size, Daily Use, Lead Time, Safety Factor, Min Stock, Opening Qty, Price"><textarea value={text.length > 20000 ? `${text.slice(0, 2000)}\n… (${text.split('\n').length} lines loaded)` : text} readOnly={text.length > 20000} onChange={e => setText(e.target.value)} /></Field>
+      {plan && <>
+        <div className="grid">
+          <Stat label="New items" value={plan.add.length} tone="green" /><Stat label="Updated" value={plan.change.length} /><Stat label="Opening stock lines" value={can('stock.adjust') ? plan.opening.length : 0} sub={inr(openingValue(plan))} /><Stat label="To check" value={plan.problems.length} tone={plan.problems.length ? 'amber' : ''} />
+        </div>
+        {plan.problems.length > 0 && <div style={{ marginBottom: 14 }}><ul className="plain">{plan.problems.slice(0, all ? 1000 : 5).map((p, k) => <li key={k}>Line {p.line}: {p.text}</li>)}</ul>{plan.problems.length > 5 && <button className="btn sm" onClick={() => setAll(!all)}>{all ? 'Show less' : `Show all ${plan.problems.length}`}</button>}</div>}
+        <button className="btn primary big" disabled={!work || !!busy} onClick={save}>{busy || 'Import'}</button>
+      </>}
+    </Card>
+  );
+}
+
+export function ItemEditor({ item, onClose }: { item: Partial<Item> & { name: string }; onClose: () => void }) {
+  const s = useStore();
   const [d, setD] = useState(item);
+  const num = (k: 'minStock' | 'dailyUse' | 'leadDays' | 'safety', label: string, hint: string) => <Field label={label} hint={hint}><input type="number" min={0} step="any" inputMode="decimal" value={d[k] || ''} onChange={e => setD({ ...d, [k]: +e.target.value })} /></Field>;
   const [scan, setScan] = useState(false);
   return (
     <Card title={d.id ? 'Edit item' : 'New item'}>
       <div className="form2">
         <Field label="Item name"><input value={d.name} onChange={e => setD({ ...d, name: e.target.value })} /></Field>
         <Field label="Unit"><input value={d.unit ?? ''} onChange={e => setD({ ...d, unit: e.target.value })} /></Field>
-        <Field label="Category (optional)"><input value={d.category ?? ''} onChange={e => setD({ ...d, category: e.target.value })} /></Field>
+        <Field label="Pack size (optional)" hint="1 roll = 25 mtr · 1 drum = 25 kg · 1 sheet = 48 x 72 inch"><input value={d.pack ?? ''} onChange={e => setD({ ...d, pack: e.target.value })} /></Field>
+        <Field label="Item code (optional)"><input value={d.code ?? ''} onChange={e => setD({ ...d, code: e.target.value })} /></Field>
+        <Field label="Group"><input list="item-groups" value={d.group ?? ''} onChange={e => setD({ ...d, group: e.target.value })} /><datalist id="item-groups">{groupsOf(s).filter(Boolean).map(g => <option key={g} value={g} />)}</datalist></Field>
+        <Field label="Category"><input list="item-cats" value={d.category ?? ''} onChange={e => setD({ ...d, category: e.target.value })} /><datalist id="item-cats">{categoriesOf(s).map(c => <option key={c} value={c} />)}</datalist></Field>
         <Field label="Tax % (blank = standard rate)"><input value={d.tax ?? ''} onChange={e => setD({ ...d, tax: e.target.value })} placeholder="e.g. 18" /></Field>
-        <Field label="Min stock (low-stock alert)"><input type="number" min={0} value={d.minStock ?? 0} onChange={e => setD({ ...d, minStock: +e.target.value })} /></Field>
+        {num('minStock', 'Minimum stock', 'Alert at this quantity')}
+        {num('dailyUse', 'Used per day', 'Blank: worked out from issues')}
+        {num('leadDays', 'Lead time (days)', 'From order to delivery')}
+        {num('safety', 'Safety factor', 'Blank: 1. Maximum = use × lead time × safety')}
         <Field label="Barcodes on the product (optional)" hint="Comma between several. If a barcode belongs to one brand only: 8901234567890=Brand">
           <input value={d.barcode ?? ''} onChange={e => setD({ ...d, barcode: e.target.value })} placeholder="e.g. 8901234567890" />
         </Field>
@@ -119,7 +154,7 @@ function PriceEditor({ item }: { item: Item }) {
   return (
     <div className="payform" style={{ maxWidth: 'none' }}>
       <b>Prices for {item.name}</b>
-      <table style={{ margin: '6px 0' }}>
+      <Table><table style={{ margin: '6px 0' }}>
         <thead><tr><th>Vendor</th><th>Brand</th><th>Price</th><th></th></tr></thead>
         <tbody>
         {rows.map(({ v, x }) => <PriceRow key={v.id + '|' + x.brand} vendorName={v.name} vendorId={v.id} itemId={item.id} brand={x.brand} price={x.price} />)}
@@ -132,8 +167,7 @@ function PriceEditor({ item }: { item: Item }) {
             onClick={async () => { if (await run(() => actions.setPrice(vendorId, item.id, normBrand(brand), price))) { setVendorId(''); setBrand(''); setPrice(0); } }}>Add</button></td>
         </tr>
         </tbody>
-      </table>
-      <p className="mut" style={{ margin: '0 0 6px' }}>Same vendor, same item, different brand = a separate row with its own price. Leave Brand empty if the item has no brand.</p>
+      </table></Table>
       <div className="row">
         <button className="btn sm" onClick={() => setEdit(!edit)}>Edit item details</button>
         <button className="btn sm" onClick={() => run(() => actions.saveItem({ id: item.id, name: item.name, active: !item.active }))}>{item.active ? 'Archive item' : 'Restore item'}</button>
@@ -155,7 +189,7 @@ function PriceRow({ vendorName, vendorId, itemId, brand, price }: { vendorName: 
       <td><input type="number" min={0} style={{ width: 110 }} value={p} onChange={e => setP(+e.target.value)} /></td>
       <td className="row">
         <button className="btn sm primary" disabled={p === price} onClick={() => run(() => actions.setPrice(vendorId, itemId, brand, p))}>Save</button>
-        <button className="btn sm danger" title={used.length ? `Used on ${used.length} PO(s); those keep their price` : ''} onClick={() => { if (confirm('Remove this vendor price?')) run(() => actions.setPrice(vendorId, itemId, brand, undefined)); }}>Remove</button>
+        <button className="btn sm danger" title={used.length ? `Used on ${used.length} PO(s); those keep their price` : ''} onClick={async () => { if (await sure('Remove this price?', `${vendorName} will no longer be offered for this item.`, 'Remove', true)) run(() => actions.setPrice(vendorId, itemId, brand, undefined)); }}>Remove</button>
       </td>
     </tr>
   );

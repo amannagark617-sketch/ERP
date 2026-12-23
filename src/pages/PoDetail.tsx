@@ -5,7 +5,7 @@ import {
   advancePaid, displayStatus, invoicesOf, isDelayed, itemName, lineName, outstanding, paidTotal, pendingQty, pendingValue, poValue,
   receiptBalance, receiptPaid, receivedQty, receivedValue, vendorOf,
 } from '../domain';
-import { Badge, Card, Empty, FileLink, Link, PayForm, Stat, go, run } from '../ui';
+import { Badge, Card, Empty, FileLink, Link, PayForm, Stat, go, run, Table } from '../ui';
 import { fmtDate, inr } from '../utils';
 import { HistoryEntry } from '../types';
 
@@ -43,8 +43,8 @@ export default function PoDetail({ id }: { id: string }) {
 
   return (
     <>
-      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
-        <h2 style={{ margin: 0 }}>{po.poNo || 'New PO'} <Badge>{displayStatus(s, po)}</Badge> {isDelayed(s, po) && <Badge>Delay</Badge>} {po.advanceRequired && po.advanceStatus !== 'Not Required' && <Badge>{po.advanceStatus}</Badge>}</h2>
+      <div className="page-h">
+        <h2>{po.poNo || 'New PO'} <Badge>{displayStatus(s, po)}</Badge> {isDelayed(s, po) && <Badge>Delay</Badge>} {po.advanceRequired && po.advanceStatus !== 'Not Required' && <Badge>{po.advanceStatus}</Badge>}</h2>
         <div className="row">
           <button className="btn primary" disabled={pdfBusy} onClick={async () => {
             setPdfBusy(true);
@@ -66,13 +66,13 @@ export default function PoDetail({ id }: { id: string }) {
       </Card>
 
       <Card title="Items">
-        <div className="tablewrap"><table>
+        <Table><table>
           <thead><tr><th>Item</th><th>Brand</th><th className="r">Price</th><th className="r">PO qty</th><th className="r">Received</th><th className="r">Pending</th><th className="r">Amount</th><th className="r">Pending value</th></tr></thead>
           <tbody>{po.lines.map(l => (
             <tr key={l.itemId + '|' + l.brand}><td>{itemName(s, l.itemId)}</td><td>{l.brand || <span className="mut">—</span>}</td><td className="r">{inr(l.price)}</td><td className="r">{l.qty}</td>
               <td className="r">{receivedQty(s, po.id, l.itemId, l.brand)}</td><td className={'r' + (sent && pendingQty(s, po, l) > 0 ? ' bad' : '')}>{pendingQty(s, po, l)}</td><td className="r">{inr(l.qty * l.price)}</td><td className="r">{pendingQty(s, po, l) > 0 ? inr(pendingQty(s, po, l) * l.price) : '—'}</td></tr>
           ))}<tr className="tot"><td colSpan={6} className="r">PO value (before tax) · still pending from vendor</td><td className="r">{inr(poValue(po))}</td><td className="r">{sent ? inr(pendingValue(s, po)) : '—'}</td></tr></tbody>
-        </table></div>
+        </table></Table>
       </Card>
 
       {money && <Card title="Payment tracking">
@@ -133,14 +133,14 @@ export default function PoDetail({ id }: { id: string }) {
 
       <Card title="Goods receipts & invoices">
         {invoicesOf(s, po.id).length === 0 ? <Empty>No goods received yet.</Empty> : (
-          <div className="tablewrap"><table>
+          <Table><table>
             <thead><tr><th>GRN</th><th>Invoice</th><th>Received</th><th className="r">Invoice total</th>{money && <><th className="r">Advance adj.</th><th className="r">Payable</th><th className="r">Paid</th><th className="r">Balance</th></>}<th>Accounts</th><th>Invoice copy</th></tr></thead>
             <tbody>{invoicesOf(s, po.id).map(r => (
               <tr key={r.id}><td>{r.grnNo || '…'}</td><td>{r.invoiceNo}<br /><span className="mut">{fmtDate(r.invoiceDate)}</span></td><td className="nw">{fmtDate(r.receivedDate)}</td>
                 <td className="r">{inr(r.grandTotal)}</td>{money && <><td className="r">{inr(r.advanceAdjusted)}</td><td className="r">{inr(r.payable)}</td>
                 <td className="r">{inr(receiptPaid(s, r))}</td><td className="r">{inr(receiptBalance(s, r))}</td></>}<td>{r.accepted ? <span className="ok">Accepted</span> : <span className="mut">Awaiting</span>}</td><td><FileLink id={r.invoiceFile} /></td></tr>
             ))}</tbody>
-          </table></div>
+          </table></Table>
         )}
       </Card>
 

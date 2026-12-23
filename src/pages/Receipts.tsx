@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { useStore } from '../store';
 import { isDelayed, isOpenPO, isReceivable, itemName, pendingValue, receivedQty, totalPending, vendorOf } from '../domain';
-import { Badge, Card, Empty, Link, Stat } from '../ui';
-import { fmtDate, inr, today } from '../utils';
+import { Badge, Card, Empty, Link, PageHead, SearchBox, Stat, Table } from '../ui';
+import { num, fmtDate, inr, today } from '../utils';
 import ReceiptForm from './ReceiptForm';
 
 /** Receiving desk: waiting POs as cards; open one and its items appear as a checklist right here. */
@@ -20,17 +20,17 @@ export default function Receipts() {
 
   return (
     <>
-      <h2>Goods Receipt</h2>
-      <div className="grid" style={{ marginBottom: 14 }}>
+      <PageHead title="Goods receipt" />
+      <div className="grid">
         <Stat label="POs waiting for goods" value={all.length} tone={all.length ? 'amber' : 'green'} />
         <Stat label="Delayed" value={all.filter(p => isDelayed(s, p)).length} tone={all.some(p => isDelayed(s, p)) ? 'red' : 'green'} />
-        <Stat label="Units still to come" value={all.reduce((a, p) => a + totalPending(s, p), 0)} />
-        <Stat label="Received today" value={todayCount} sub="goods receipts" />
+        <Stat label="Units still to come" value={num(all.reduce((a, p) => a + totalPending(s, p), 0))} />
+        <Stat label="Received today" value={todayCount} />
       </div>
       {done && <div className="note">✓ {done} <a href="#" onClick={e => { e.preventDefault(); setDone(''); }}>dismiss</a></div>}
 
       <div className="row" style={{ marginBottom: 12 }}>
-        <input placeholder="Search PO number or vendor…" value={q} onChange={e => setQ(e.target.value)} style={{ minWidth: 280 }} />
+        <SearchBox value={q} onChange={setQ} placeholder="Search PO or vendor" />
       </div>
 
       {waiting.length === 0 ? <Card><Empty>No POs are waiting for goods{q ? ' that match your search' : ''}.</Empty></Card> : waiting.map(p => {
@@ -55,20 +55,20 @@ export default function Receipts() {
                 return <span key={l.itemId + '|' + l.brand} className={'chip' + (pend === 0 ? ' done' : '')}>{itemName(s, l.itemId)}{l.brand ? ` (${l.brand})` : ''} · {pend === 0 ? '✓' : `${pend} pending`}</span>;
               })}</div>
             )}
-            {isOpen && <ReceiptForm poId={p.id} inline onDone={() => { setOpenId(undefined); setDone(`Added to inventory against ${p.poNo}. Anything short is still pending from the vendor.`); }} />}
+            {isOpen && <ReceiptForm poId={p.id} inline onDone={() => { setOpenId(undefined); setDone(`${p.poNo}: goods added to stock.`); }} />}
           </section>
         );
       })}
 
       <Card title="Goods received so far">
         {grns.length === 0 ? <Empty>Nothing received yet.</Empty> : (
-          <div className="tablewrap"><table>
+          <Table><table>
             <thead><tr><th>GRN</th><th>PO</th><th>Invoice</th><th>Factory In</th><th className="r">Items</th><th className="r">Grand total</th></tr></thead>
             <tbody>{grns.slice(0, 60).map(r => {
               const po = s.pos.find(p => p.id === r.poId);
               return <tr key={r.id}><td>{r.grnNo || '…'}</td><td>{po ? <Link to={`/pos/${po.id}`}>{po.poNo}</Link> : '—'}</td><td>{r.invoiceNo} · {fmtDate(r.invoiceDate)}</td><td className="nw">{fmtDate(r.receivedDate)}</td><td className="r">{r.lines.length}</td><td className="r">{inr(r.grandTotal)}</td></tr>;
             })}</tbody>
-          </table></div>
+          </table></Table>
         )}
       </Card>
     </>

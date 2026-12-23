@@ -6,8 +6,10 @@ import { Applied, ApiError, api, isConnected } from './api';
 import { applyConfig, cfg } from './config';
 import { advanceAvailable, approvalRoute, computeReceipt, dueDateFor, itemOf, lineName, poValue, receiptBalance, receivedQty, sameLine, stockOnHand, vendorOf } from './domain';
 import { normBrand } from './shared/keys';
-import { UploadFile, fileToUpload, round2, today, uid } from './utils';
+import { parsePack, q6, snapTo } from './shared/pack';
+import { UploadFile, fileToUpload, num, round2, today, uid } from './utils';
 import { DATA_TABLES } from './shared/schema';
+import { ImportPlan, ImportRow, patchOf } from './importItems';
 
 // ------------------------------------------------------------------ session + snapshot
 export type Phase = 'boot' | 'setup' | 'login' | 'ready';
@@ -22,6 +24,9 @@ export interface Snap {
   /** older settled records are not loaded; "Load full history" fetches them */
   partial: boolean;
   cutoff: string;
+  /** version of the pasted Code.gs (0 = older than version numbers) */
+  server: number;
+  issues: string[];
 }
 
 const SESSION_KEY = 'littlenap-session';
@@ -30,7 +35,7 @@ let lastStamp = '';
 let loadAll = false;
 let stockBase: Record<string, number> = {};
 let flat: Flat = emptyFlat();
-let snap: Snap = { phase: 'boot', user: null, roles: [], state: nest(flat), busy: 0, syncedAt: 0, error: '', partial: false, cutoff: '' };
+let snap: Snap = { phase: 'boot', user: null, roles: [], state: nest(flat), busy: 0, syncedAt: 0, error: '', partial: false, cutoff: '', server: 0, issues: [] };
 const listeners = new Set<() => void>();
 
 function set(patch: Partial<Snap>) { snap = { ...snap, ...patch }; listeners.forEach(l => l()); }
@@ -50,9 +55,16 @@ export const useAuth = () => {
 export const currentToken = () => token;
 
 const store = {
-  get: () => { try { return sessionStorage.getItem(SESSION_KEY); } catch { return null; } },
-  put: (v: string) => { try { sessionStorage.setItem(SESSION_KEY, v); } catch { /* ignore */ } },
-  del: () => { try { sessionStorage.removeItem(SESSION_KEY); } catch { /* ignore */ } },
+  get: () => { try { return sessionStorage.getItem(SESSION_KEY) || localStorage.getItem(SESSION_KEY); } catch { return null; } },
+  /** `keep` = stay signed in on this device (own phone / own computer); otherwise closing the tab signs out */
+  put: (v: string, keep: boolean) => { try { (keep ? localStorage : sessionStorage).setItem(SESSION_KEY, v); } catch { /* ignore */ } },
+  del: () => { try { sessionStorage.removeItem(SESSION_KEY); localStorage.removeItem(SESSION_KEY); } catch { /* ignore */ } },
+};
+const LAST_KEY = 'littlenap-last-login';
+/** The Login ID typed last on this device (never the password). */
+export const lastLogin = {
+  get: () => { try { return localStorage.getItem(LAST_KEY) || ''; } catch { return ''; } },
+  set: (v: string) => { try { localStorage.setItem(LAST_KEY, v); } catch { /* ignore */ } },
 };
 
 function applyBoot(b: Awaited<ReturnType<typeof api.bootstrap>>) {
@@ -62,7 +74,7 @@ function applyBoot(b: Awaited<ReturnType<typeof api.bootstrap>>) {
   stockBase = b.stockBase || {};
   lastStamp = b.stamp;
   applyConfig(b.config.settings, b.config.approvers);
-  set({ user: b.user, roles: b.config.roles, state: nest(flat, stockBase), syncedAt: Date.now(), phase: 'ready', error: '', partial: b.partial, cutoff: b.cutoff });
+  set({ user: b.user, roles: b.config.roles, state: nest(flat, stockBase), syncedAt: Date.now(), phase: 'ready', error: '', partial: b.partial, cutoff: b.cutoff, server: b.server ?? 0, issues: b.issues ?? [] });
 }
 
 export async function init() {
@@ -78,17 +90,21 @@ export async function init() {
   set({ phase: 'login' });
 }
 
-export async function login(loginId: string, password: string) {
-  const r = await api.login(loginId, password);
+export async function login(loginId: string, password: string, keep = false) {
+  const r = await api.login(loginId.trim(), password);
   token = r.token;
-  store.put(token);
-  applyBoot(await api.bootstrap(token, loadAll));
+  store.put(token, keep);
+  lastLogin.set(loginId.trim());
+  applyBoot(r.boot ?? await api.bootstrap(token, loadAll)); // an older Code.gs does not send the data along
 }
+/** Try again with the session we already have (after the internet was gone). */
+export const hasSession = () => !!store.get();
+export const retry = () => { set({ phase: 'boot', error: '' }); return init(); };
 
 export async function logout() {
   if (token) await api.logout(token);
   token = ''; store.del(); flat = emptyFlat(); loadAll = false;
-  set({ phase: isConnected() ? 'login' : 'setup', user: null, state: nest(flat) });
+  set({ phase: isConnected() ? 'login' : 'setup', user: null, state: nest(flat), error: '' });
 }
 
 export const goSetup = () => set({ phase: 'setup' });
@@ -111,7 +127,7 @@ setInterval(async () => {
   try {
     const { stamp } = await api.stamp(token);
     if (stamp !== lastStamp && snap.busy === 0) await reload();
-  } catch { /* offline or session ended: the next action will say so */ }
+  } catch (e) { if (e instanceof ApiError && e.code === 'AUTH') { token = ''; store.del(); set({ phase: 'login', user: null, error: 'You were signed out because the app was not used for a while. Please sign in again.' }); } /* offline: the next action will say so */ }
 }, 30_000);
 
 export const fetchHistory = async (ref: string): Promise<HistoryEntry[]> => (await api.history(token, ref)).entries;
@@ -184,6 +200,9 @@ export interface PoInput {
   advanceAmount: number;
   expectedDate: string;
 }
+
+/** Rows sent per save (the server accepts at most 300). */
+const CHUNK = 250;
 
 export const actions = {
   /** Create or edit a PO. Prices always come from the vendor's price list. */
@@ -285,7 +304,7 @@ export const actions = {
           note += `; PO quantity of ${lineName(s, pl)} changed ${pl.qty} → ${l.poQty} (invoice mismatch)`;
           pl.qty = l.poQty;
         }
-        if (l.qty > pl.qty - receivedQty(s, po.id, l.itemId, pl.brand) + 1e-9) throw new Error('Received quantity is more than the pending PO quantity');
+        if (l.qty > pl.qty - receivedQty(s, po.id, l.itemId, pl.brand) + 1e-6) throw new Error('Received quantity is more than the pending PO quantity');
         lines.push({ itemId: l.itemId, brand: pl.brand, qty: l.qty, price: pl.price, taxRate: l.taxRate });
       }
       const t = computeReceipt(lines);
@@ -326,33 +345,61 @@ export const actions = {
   }),
 
   // ---- stock out / adjustments
-  issueStock: (itemId: string, brand: string, qty: number, toDept: string, note: string, date: string) => mutate('stock.issue', `Issued ${qty} to ${toDept}`, s => {
-    const item = itemOf(s, itemId);
-    if (!item) throw new Error('Select an item');
-    if (!(qty > 0)) throw new Error('Enter the quantity');
-    if (!toDept.trim()) throw new Error('Enter who the stock is issued to (department / purpose)');
-    const have = stockOnHand(s, itemId, brand);
-    if (qty > have) throw new Error(`Only ${have} ${item.unit} of ${lineName(s, { itemId, brand })} in stock`);
-    s.stock.push({ id: uid(), date, itemId, brand: normBrand(brand), type: 'OUT', qty, toDept: toDept.trim(), note: note.trim() });
-  }),
   /** Several scanned items to one department, saved together (all or nothing). */
-  issueMany: (lines: { itemId: string; brand: string; qty: number }[], toDept: string, date: string) => mutate('stock.issue', `Issued ${lines.length} scanned item(s) to ${toDept.trim()}`, s => {
-    if (!lines.length) throw new Error('Scan at least one item');
+  issueMany: (lines: { itemId: string; brand: string; qty: number; how?: string }[], toDept: string, date: string, note = '') => mutate('stock.issue', `Issued ${lines.length} item(s) to ${toDept.trim()}`, s => {
+    if (!lines.length) throw new Error('Add at least one item');
     if (!toDept.trim()) throw new Error('Enter who the stock is issued to (department / purpose)');
     for (const l of lines) {
       const item = itemOf(s, l.itemId);
       if (!item) throw new Error('Unknown item');
       if (!(l.qty > 0)) throw new Error('Enter the quantity');
       const have = stockOnHand(s, l.itemId, l.brand);
-      if (l.qty > have) throw new Error(`Only ${have} ${item.unit} of ${lineName(s, l)} in stock`);
-      s.stock.push({ id: uid(), date, itemId: l.itemId, brand: normBrand(l.brand), type: 'OUT', qty: l.qty, toDept: toDept.trim(), note: 'Scanned' });
+      const qty = snapTo(l.qty, have);
+      if (qty > have) throw new Error(`Only ${num(have)} ${item.unit} of ${lineName(s, l)} in stock`);
+      s.stock.push({ id: uid(), date, itemId: l.itemId, brand: normBrand(l.brand), type: 'OUT', qty, toDept: toDept.trim(), note: [note.trim(), l.how].filter(Boolean).join(' · ') });
     }
   }),
+  /** A physical count: only the differences are booked. `book` = what the system showed when the figure was typed, so an issue made meanwhile is not undone. */
+  countStock: async (rows: { itemId: string; brand: string; book: number; counted: number }[], date: string, onSaved?: (part: { itemId: string; brand: string }[]) => void) => {
+    const diffs = rows.filter(r => q6(r.counted - r.book) !== 0);
+    if (!diffs.length) throw new Error('Every counted quantity matches the system – nothing to correct');
+    if (diffs.some(r => !(r.counted >= 0))) throw new Error('A counted quantity cannot be negative');
+    for (let i = 0; i < diffs.length; i += CHUNK) {
+      const part = diffs.slice(i, i + CHUNK);
+      await mutate('stock.adjust', `Stock count: ${part.length} difference(s) corrected`, s => part.forEach(r => s.stock.push({
+        id: uid(), date, itemId: r.itemId, brand: normBrand(r.brand), type: 'ADJUST', qty: q6(r.counted - r.book), toDept: '', note: `Stock count: system ${num(r.book)}, counted ${num(r.counted)}`,
+      })));
+      onSaved?.(part); // these lines are booked: a retry after a lost connection must not book them again
+    }
+    return diffs.length;
+  },
+  /** Add / update many items from a pasted list, then their opening stock. */
+  importItems: async (plan: ImportPlan, date: string, onProgress?: (text: string) => void) => {
+    const ids = new Map<ImportRow, string>();
+    const jobs: { row: ImportRow; item?: Item }[] = [...plan.add.map(row => ({ row })), ...plan.change];
+    for (let i = 0; i < jobs.length; i += CHUNK) {
+      onProgress?.(`Saving items ${i + 1}–${Math.min(jobs.length, i + CHUNK)} of ${jobs.length}…`);
+      const part = jobs.slice(i, i + CHUNK);
+      await mutate('master.manage', `Item list imported (${part.length})`, s => part.forEach(({ row, item }) => {
+        if (item) { Object.assign(s.items.find(x => x.id === item.id)!, patchOf(row, item)); return; }
+        const id = uid(); ids.set(row, id);
+        s.items.push({ id, unit: 'pcs', category: '', minStock: 0, tax: '', barcode: '', code: '', group: '', pack: '', dailyUse: 0, leadDays: 0, safety: 0, active: true, ...patchOf(row), name: row.name });
+      }));
+    }
+    const open = plan.opening;
+    for (let i = 0; i < open.length; i += CHUNK) {
+      onProgress?.(`Saving opening stock ${i + 1}–${Math.min(open.length, i + CHUNK)} of ${open.length}…`);
+      const part = open.slice(i, i + CHUNK);
+      await mutate('stock.adjust', `Opening stock imported (${part.length})`, s => part.forEach(({ row, item }) => s.stock.push({
+        id: uid(), date, itemId: item?.id ?? ids.get(row)!, brand: normBrand(row.brand), type: 'ADJUST', qty: row.qty!, toDept: '', note: 'Opening stock', price: row.price || 0,
+      })));
+    }
+  },
   adjustStock: (itemId: string, brand: string, qty: number, note: string, date: string) => mutate('stock.adjust', `Stock adjusted by ${qty}`, s => {
     if (!itemOf(s, itemId)) throw new Error('Select an item');
     if (!qty) throw new Error('Enter the quantity (use a minus sign to reduce stock)');
     if (!note.trim()) throw new Error('Give a reason for the adjustment');
-    s.stock.push({ id: uid(), date, itemId, brand: normBrand(brand), type: 'ADJUST', qty, toDept: '', note: note.trim() });
+    s.stock.push({ id: uid(), date, itemId, brand: normBrand(brand), type: 'ADJUST', qty: qty < 0 ? -snapTo(-qty, stockOnHand(s, itemId, brand)) : qty, toDept: '', note: note.trim() });
   }),
 
   // ---- price queries (on PO lines)
@@ -371,10 +418,15 @@ export const actions = {
   saveItem: (it: Partial<Item> & { name: string }) => mutate('master.manage', '', s => {
     if (!it.name.trim()) throw new Error('Enter the item name');
     if (s.items.some(x => x.id !== it.id && x.name.trim().toLowerCase() === it.name.trim().toLowerCase())) throw new Error('An item with this name already exists');
+    if (it.pack?.trim() && !parsePack(it.pack, it.unit || 'pcs')) throw new Error(`Pack size “${it.pack}” is not understood. Write it like “1 roll = 25 ${it.unit || 'pcs'}”.`);
+    const code = it.code?.trim().toLowerCase();
+    const twin = code && s.items.find(x => x.id !== it.id && x.code?.trim().toLowerCase() === code);
+    if (twin) throw new Error(`Item code ${it.code} is already used for ${twin.name}`);
     const clash = barcodeClash(s, it.id, it.barcode);
     if (clash) throw new Error(`Barcode ${clash.code} is already used for ${clash.name}`);
     if (it.id) Object.assign(s.items.find(x => x.id === it.id)!, it);
-    else s.items.push({ id: uid(), name: it.name.trim(), unit: it.unit || 'pcs', category: it.category || '', minStock: it.minStock || 0, tax: it.tax ?? '', barcode: it.barcode ?? '', active: true });
+    else s.items.push({ id: uid(), name: it.name.trim(), unit: it.unit || 'pcs', category: it.category || '', minStock: it.minStock || 0, tax: it.tax ?? '', barcode: it.barcode ?? '',
+      code: it.code?.trim() ?? '', group: it.group?.trim() ?? '', pack: it.pack?.trim() ?? '', dailyUse: it.dailyUse || 0, leadDays: it.leadDays || 0, safety: it.safety || 0, active: true });
   }),
   saveVendor: (v: Omit<Vendor, 'id'> & { id?: string }) => mutate('master.manage', '', s => {
     if (!v.name.trim()) throw new Error('Enter the vendor name');

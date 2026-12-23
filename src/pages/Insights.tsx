@@ -1,7 +1,7 @@
 import { useStore, useAuth } from '../store';
-import { approvalRoute, invoicesOf, isLowStock, isOpenPO, itemOf, onOrder, poValue, receiptBalance, stockOnHand, totalPending, vendorOf } from '../domain';
-import { Card, Empty, Link } from '../ui';
-import { fmtDate, inr, today } from '../utils';
+import { approvalRoute, invoicesOf, isLowStock, isOpenPO, onOrder, orderNow, poValue, receiptBalance, stockOnHand, totalPending, vendorOf } from '../domain';
+import { Card, Empty, Link, Table } from '../ui';
+import { fmtDate, inr, num, today } from '../utils';
 import { MONTHS } from '../shared/dates';
 
 const dayNo = (d: string) => Math.floor(new Date(d + 'T00:00:00Z').getTime() / 864e5);
@@ -16,10 +16,10 @@ export function QuickActions() {
   const btn = (to: string, label: string, primary = false, badge?: number) =>
     <Link key={label} to={to} className={'btn' + (primary ? ' primary' : '')}>{label}{badge ? <span className="pill">{badge}</span> : null}</Link>;
   const list = [
-    can('po.save') && btn('/pos/new', '+ New purchase order', true),
+    can('po.save') && btn('/pos/new', 'New purchase order', true),
     can('po.approve') && sees('Purchase Orders') && btn('/pos', 'Approvals', waitingApproval > 0, waitingApproval),
     can('receipt.create') && sees('Goods Receipt') && btn('/receipts', 'Receive goods', true),
-    can('stock.issue') && sees('Stock') && btn('/stock', 'Issue stock'),
+    can('stock.issue') && sees('Stock') && btn('/stock/issue', 'Issue stock'),
     (can('payment.make') || can('invoice.accept')) && sees('Accounts') && btn('/accounts', 'Payments & invoices', true),
     can('master.manage') && sees('Items & Prices') && btn('/items', 'Items & prices'),
   ].filter(Boolean);
@@ -87,7 +87,7 @@ export function ManagerInsights() {
       <Card title="Delivery performance">
         {done.length === 0 ? <Empty>Shows once POs are completely received.</Empty> : (
           <>
-            <p style={{ fontSize: 28, fontWeight: 700, margin: '0 0 4px' }} className={onTime / done.length >= 0.8 ? 'ok' : 'bad'}>{Math.round((onTime / done.length) * 100)}% on time</p>
+            <p className={'bignum ' + (onTime / done.length >= 0.8 ? 'ok' : 'bad')}>{Math.round((onTime / done.length) * 100)}% on time</p>
             <p className="mut" style={{ marginTop: 0 }}>{onTime} of {done.length} completed POs arrived by the expected date.</p>
             {lateTop.length > 0 && <p style={{ margin: 0 }}>Most late deliveries: {lateTop.map(([id, n]) => `${vendorOf(s, id)?.name ?? id} (${n})`).join(', ')}</p>}
           </>
@@ -131,22 +131,19 @@ export function PayablesAgeing() {
   );
 }
 
-/** Stock / Purchase / Inventory: what runs short and whether an open PO already covers it. */
+/** What runs short and whether an open PO already covers it. */
 export function StockWatch() {
   const s = useStore();
-  const low = s.items.filter(i => i.active && isLowStock(s, i)).map(i => ({ i, have: stockOnHand(s, i.id), ord: onOrder(s, i.id) }));
+  const low = s.items.filter(i => i.active && isLowStock(s, i)).map(i => ({ i, have: stockOnHand(s, i.id), ord: onOrder(s, i.id), need: orderNow(s, i) })).sort((a, b) => b.need - a.need);
+  if (!low.length) return null;
   return (
-    <Card title="Stock watch – running low" actions={<Link to="/stock">Open Stock</Link>}>
-      {low.length === 0 ? <Empty>Nothing is below its minimum.</Empty> : (
-        <div className="tablewrap"><table>
-          <thead><tr><th>Item</th><th className="r">In stock</th><th className="r">Minimum</th><th className="r">On order</th><th>Action</th></tr></thead>
-          <tbody>{low.map(({ i, have, ord }) => {
-            const covered = itemOf(s, i.id) && have + ord > i.minStock;
-            return <tr key={i.id}><td>{i.name}</td><td className="r bad"><b>{have}</b> {i.unit}</td><td className="r">{i.minStock}</td><td className="r">{ord || '—'}</td>
-              <td>{covered ? <span className="ok">Covered by open PO</span> : <span className="bad">Order needed</span>}</td></tr>;
-          })}</tbody>
-        </table></div>
-      )}
+    <Card title="Running low" actions={<Link to="/stock/order" className="btn sm">See all {low.length}</Link>}>
+      <Table><table>
+        <thead><tr><th>Item</th><th className="r">In stock</th><th className="r">On order</th><th className="r">Still to order</th></tr></thead>
+        <tbody>{low.slice(0, 6).map(({ i, have, ord, need }) => (
+          <tr key={i.id}><td><b>{i.name}</b></td><td className="r nw bad">{num(have)} {i.unit}</td><td className="r">{num(ord)}</td><td className="r">{need ? <b>{num(need)}</b> : <span className="ok">covered</span>}</td></tr>
+        ))}</tbody>
+      </table></Table>
     </Card>
   );
 }

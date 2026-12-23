@@ -38,12 +38,15 @@ var host = {
     if (!sh) { sh = ss.insertSheet(name); sh.setFrozenRows(1); }
     var width = Math.max(sh.getLastColumn(), 1);
     var existing = sh.getRange(1, 1, 1, width).getValues()[0].map(String);
-    headers.forEach(function (h) {
-      if (existing.indexOf(h) < 0) {
-        var col = existing.filter(function (x) { return x !== ''; }).length + 1;
-        sh.getRange(1, col).setValue(h).setFontWeight('bold').setBackground('#f3e5d8');
-        existing[col - 1] = h;
-      }
+    headers.forEach(function (h, n) {
+      if (existing.indexOf(h) >= 0) return;
+      // a new column goes next to its neighbour, not to the far end of a sheet that is already in use
+      var used = existing.filter(function (x) { return x !== ''; }).length;
+      var prev = n > 0 ? existing.indexOf(headers[n - 1]) + 1 : 0;
+      var col = used + 1;
+      if (prev > 0 && prev < used) { sh.insertColumnAfter(prev); col = prev + 1; existing.splice(prev, 0, h); }
+      else existing[used] = h;
+      sh.getRange(1, col).setValue(h);
     });
     if (color) sh.setTabColor(color);
     // Text columns stay text (so 0012 or 2026-10-12 are never auto-converted)
@@ -51,6 +54,34 @@ var host = {
       var c = existing.indexOf(h) + 1;
       if (c > 0) sh.getRange(2, c, Math.max(sh.getMaxRows() - 1, 1), 1).setNumberFormat('@');
     });
+  },
+  // Makes a tab easy to edit by hand: drop-downs, a note on each heading, technical columns hidden. Looks only: no value is touched.
+  dress: function (name, cols) {
+    host._forget();
+    var sh = host._sh(name), hdr = host._hdr(name), rows = Math.max(sh.getMaxRows() - 1, 1);
+    var head = sh.getRange(1, 1, 1, hdr.length);
+    head.setFontWeight('bold').setWrap(true).setVerticalAlignment('middle').setBackground('#dff1ee');
+    var firstShown = 0;
+    cols.forEach(function (c) {
+      var i = hdr.indexOf(c.header) + 1;
+      if (i < 1) return;
+      var body = sh.getRange(2, i, rows, 1);
+      if (c.num) body.setNumberFormat(c.money ? '#,##0.00' : 'General');
+      sh.getRange(1, i).setNote(c.note || '');
+      if (c.hide) { sh.hideColumns(i); return; }
+      if (!firstShown || i < firstShown) firstShown = i;
+      sh.setColumnWidth(i, c.width);
+      var rule = null;
+      if (c.list) rule = SpreadsheetApp.newDataValidation().requireValueInList(c.list, true).setAllowInvalid(true).build();
+      else if (c.from) {
+        var src = host._sh(c.from[0]), at = host._hdr(c.from[0]).indexOf(c.from[1]) + 1;
+        if (at > 0) rule = SpreadsheetApp.newDataValidation().requireValueInRange(src.getRange(2, at, Math.max(src.getMaxRows() - 1, 1), 1), true).setAllowInvalid(true).build();
+      }
+      if (rule) body.setDataValidation(rule); else body.clearDataValidations();
+    });
+    sh.setFrozenRows(1);
+    if (firstShown > 0 && firstShown <= 2) sh.setFrozenColumns(firstShown);
+    if (!sh.getFilter()) sh.getRange(1, 1, rows + 1, hdr.length).createFilter();
   },
 
   // Every call into SpreadsheetApp is a slow round trip, so within ONE request we remember sheet objects, header rows and row counts.
@@ -104,6 +135,38 @@ var host = {
     var idx = ++lr[name];
     host._write(name, idx, row, true);
     return idx;
+  },
+  // Several new rows with ONE write
+  appendMany: function (name, rows) {
+    var sh = host._sh(name), headers = host._hdr(name);
+    var lr = (host._lastRow = host._lastRow || {});
+    if (lr[name] === undefined) lr[name] = Math.max(sh.getLastRow(), 1);
+    var first = lr[name] + 1;
+    var need = first + rows.length - 1 - sh.getMaxRows();
+    if (need > 0) sh.insertRowsAfter(sh.getMaxRows(), need);
+    sh.getRange(first, 1, rows.length, headers.length).setValues(rows.map(function (row) {
+      return headers.map(function (h) { return h && Object.prototype.hasOwnProperty.call(row, h) ? row[h] : ''; });
+    }));
+    lr[name] += rows.length;
+    return first;
+  },
+  // Several changed rows: one read, then only writes (Google groups consecutive writes by itself)
+  updateMany: function (name, rows) {
+    var sh = host._sh(name), headers = host._hdr(name);
+    var top = rows.reduce(function (m, r) { return Math.min(m, r.idx); }, Infinity), end = rows.reduce(function (m, r) { return Math.max(m, r.idx); }, 0);
+    var block = sh.getRange(top, 1, end - top + 1, headers.length).getValues();
+    rows.forEach(function (r) {
+      var cur = block[r.idx - top];
+      headers.forEach(function (h, j) { if (h && Object.prototype.hasOwnProperty.call(r.row, h)) cur[j] = r.row[h]; });
+    });
+    // rows that lie next to each other are written together
+    var list = rows.map(function (r) { return r.idx; }).sort(function (a, b) { return a - b; });
+    for (var i = 0; i < list.length;) {
+      var j = i;
+      while (j + 1 < list.length && list[j + 1] === list[j] + 1) j++;
+      sh.getRange(list[i], 1, j - i + 1, headers.length).setValues(block.slice(list[i] - top, list[j] - top + 1));
+      i = j + 1;
+    }
   },
   update: function (name, idx, row) { host._write(name, idx, row, false); },
   remove: function (name, idx) { host._sh(name).deleteRow(idx); host._forget(); },
@@ -175,6 +238,24 @@ function setup() {
   try { SpreadsheetApp.getUi().alert(out); } catch (e) { /* not run from a Sheet window */ }
   return out;
 }
+
+// ---------------------------------------------------------------- menu inside the Google Sheet
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Little Nap')
+    .addItem('Check for mistakes', 'checkSheet')
+    .addItem('Tidy up tabs and drop-downs', 'tidySheet')
+    .addToUi();
+}
+/** Completes rows typed by hand and lists anything the app cannot understand. */
+function checkSheet() {
+  host._forget();
+  var list = host.withLock(function () { return Core.checkSheet(host); });
+  var msg = list.length ? list.slice(0, 25).join('\n\n') + (list.length > 25 ? '\n\n... and ' + (list.length - 25) + ' more' : '') : 'Everything is fine. The app already uses your changes.';
+  try { SpreadsheetApp.getUi().alert(list.length ? 'Please check' : 'All good', msg, SpreadsheetApp.getUi().ButtonSet.OK); } catch (e) { Logger.log(msg); }
+  return msg;
+}
+/** Puts the drop-downs, notes and hidden technical columns back. Your data is not changed. */
+function tidySheet() { host._forget(); Core.tidy(host); }
 
 // ---------------------------------------------------------------- automatic backups
 var BACKUP_KEEP = 12;     // how many monthly copies to keep

@@ -631,4 +631,88 @@ await test('barcodes are saved on the item by the Admin only', () => {
   assert.equal(boot('inventory').data.items.find(i => i.id === 'I2').barcode, '08901234567890, 8902=Kurlon');
 });
 
+console.log('logins');
+await test('a role decides access, not the Level typed next to the person', () => {
+  host.append('Users', { 'Login ID': 'typed', Password: 'typed123', 'Full Name': 'Typed In Sheet', Role: 'Purchase', Level: 5 }); // Active left blank = Yes
+  const r = login('typed', 'typed123');
+  assert.ok(r.ok, r.error); assert.ok(!r.user.permissions.includes('users.manage')); assert.ok(!r.user.screens.includes('Users & Access'));
+  assert.ok(boot('admin').user.permissions.includes('users.manage'));
+});
+await test('a space added by a phone keyboard does not matter; login brings the first screen along', () => {
+  const r = call({ action: 'login', loginId: ' FactoryHead ', password: 'factoryhead123 ', boot: true });
+  assert.ok(r.ok, r.error); assert.ok(r.boot.data.items.length > 0 && r.boot.server > 0); assert.ok(!JSON.stringify(r).includes('sha256:'));
+});
+await test('unknown role / switched off login say so; wrong password never does', () => {
+  const r = sheetRow('Users', x => x['Login ID'] === 'typed');
+  host.update('Users', r.__row, { Role: 'Purchse' });
+  assert.match(login('typed', 'typed123').error, /Purchse.*does not exist/);
+  host.update('Users', r.__row, { Role: 'Purchase', 'Active (Yes/No)': 'No' });
+  assert.match(login('typed', 'typed123').error, /switched off/); assert.match(login('typed', 'x').error, /Wrong Login/); assert.match(login('nobody', 'x').error, /Wrong Login/);
+  host.update('Users', r.__row, { 'Active (Yes/No)': 'Yes' });
+});
+await test('a new password from the Admin unlocks a locked login', () => {
+  for (let i = 0; i < 6; i++) login('typed', 'bad');
+  assert.match(login('typed', 'typed123').error, /Too many/);
+  assert.ok(call({ action: 'users.save', token: T.admin, user: { loginId: 'typed', name: 'T', role: 'Purchase', level: 2, active: true, password: 'fresh-pass' } }).ok);
+  assert.ok(login('typed', 'fresh-pass').ok);
+});
+
+console.log('easy editing in the Google Sheet');
+await test('a copied item row (same hidden ID) becomes a new item; the original keeps its history', () => {
+  const src = sheetRow('Items', x => x['Item ID'] === 'I3');
+  const { __row, ...copy } = src;
+  host.append('Items', { ...copy, 'Item Name': 'Foam sheet 50D' });
+  const items = boot('admin').data.items;
+  assert.equal(items.find(i => i.id === 'I3').name, src['Item Name']);
+  const n = items.find(i => i.name === 'Foam sheet 50D'); assert.ok(n && n.id !== 'I3');
+  assert.equal(new Set(items.map(i => i.id)).size, items.length);
+});
+await test('changing the vendor or item NAME on a Prices row is taken over', () => {
+  const p = sheetRow('Prices', x => x['Vendor Name'] === 'Bharat Foam' && x['Item ID'] === 'I4');
+  host.update('Prices', p.__row, { 'Item Name': 'Foam sheet 50D', 'Agreed Price (Rs)': 'Rs 2,150' });
+  const b = boot('admin'), id = b.data.items.find(i => i.name === 'Foam sheet 50D').id;
+  assert.equal(b.data.prices.find(x => x.vendorId === 'V4' && x.itemId === id).price, 2150);
+  assert.ok(!b.data.prices.some(x => x.vendorId === 'V4' && x.itemId === 'I4'));
+});
+await test('renaming an item in the Items tab updates its price rows', () => {
+  const i = sheetRow('Items', x => x['Item Name'] === 'Foam sheet 50D');
+  host.update('Items', i.__row, { 'Item Name': 'Foam sheet 50 density' }); boot('admin');
+  assert.ok(sheetRow('Prices', x => x['Item Name'] === 'Foam sheet 50 density'));
+});
+await test('a stock correction typed by hand counts; a copied stock row is a new entry', () => {
+  const have = () => { const b = boot('admin', true); return (b.stockBase['I2|'] || 0) + b.data.stock.filter(r => r.itemId === 'I2' && !r.brand).reduce((a, r) => a + (r.type === 'OUT' ? -r.qty : r.qty), 0); };
+  const before = have(), name = sheetRow('Items', x => x['Item ID'] === 'I2')['Item Name'];
+  host.append('Stock', { Item: name.toUpperCase(), Quantity: 7, Note: 'found' });
+  assert.equal(have(), before + 7);
+  const { __row, ...row } = sheetRow('Stock', x => x.Note === 'found');
+  host.append('Stock', { ...row, Quantity: -2, Note: 'damaged' });
+  assert.equal(have(), before + 5);
+});
+await test('mistakes are listed for the Admin in plain words, nobody else sees them', () => {
+  host.append('Prices', { 'Vendor Name': 'No Such Vendor', 'Item Name': 'Zip', 'Agreed Price (Rs)': 5 });
+  host.append('Stock', { Item: 'No Such Item', Quantity: 5 });
+  host.append('Items', { 'Item Name': 'zip', 'Min Stock (low-stock alert)': 'ten' });
+  const l = boot('admin').issues.join('\n');
+  assert.match(l, /Prices row \d+: vendor “No Such Vendor”/); assert.match(l, /Stock row \d+: item “No Such Item”/); assert.match(l, /“zip” is also in row/); assert.match(l, /must be a number/);
+  assert.equal(sheetRow('Items', x => x['Item Name'] === 'zip')['Min Stock (low-stock alert)'], 'ten', 'what was typed is not wiped');
+  assert.equal(boot('inventory').issues, undefined);
+  assert.deepEqual(M.checkSheet(host).length > 0, true);
+});
+await test('quarter sheets and odd metres: stock ends at exactly zero, a wrong Pack Size is reported', () => {
+  const r = commit('admin', 'master.manage', [up('items', { id: 'SH', name: 'Test foam sheet', unit: 'sheet', category: '', pack: '1 sheet = 48 x 72 inch', active: true })]); assert.ok(r.ok, r.error);
+  assert.ok(commit('admin', 'stock.adjust', [up('stock', { id: 'sh0', date: TODAY, itemId: 'SH', type: 'ADJUST', qty: 1, note: 'Opening stock', price: 550 })]).ok);
+  const out = (id, qty) => commit('inventory', 'stock.issue', [up('stock', { id, date: TODAY, itemId: 'SH', type: 'OUT', qty, toDept: 'Cutting', note: '1 pcs 24x24 inch' })]);
+  for (const [i, q] of [0.333333, 0.333333, 0.333334].entries()) { const x = out('sh' + (i + 1), q); assert.ok(x.ok, x.error); }
+  assert.match(out('sh9', 0.01).error, /Only 0 sheet/);
+  const it = sheetRow('Items', x => x['Item ID'] === 'SH'); host.update('Items', it.__row, { 'Pack Size': '1 sheet = big' });
+  assert.match(boot('admin').issues.join('\n'), /Pack Size “1 sheet = big” is not understood/);
+});
+await test('300 rows in one save (count / import)', () => {
+  const n = host.read('Items').length;
+  const r = commit('admin', 'master.manage', Array.from({ length: 300 }, (_, i) => up('items', { id: 'bulk' + i, name: 'Bulk ' + i, unit: 'pcs', category: 'c', group: 'Domestic', dailyUse: 2, leadDays: 5, safety: 1.5, active: true })));
+  assert.ok(r.ok, r.error); assert.equal(host.read('Items').length, n + 300);
+  assert.equal(sheetRow('Items', x => x['Item Name'] === 'Bulk 7')['Daily Use'], 2);
+  assert.ok(commit('admin', 'stock.adjust', Array.from({ length: 300 }, (_, i) => up('stock', { id: 'bs' + i, date: TODAY, itemId: 'bulk' + i, type: 'ADJUST', qty: 3, note: 'Opening stock', price: 10 }))).ok);
+});
+
 console.log(`\n${passed} passed`);

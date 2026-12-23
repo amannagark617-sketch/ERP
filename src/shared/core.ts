@@ -2,12 +2,14 @@
  * Server logic. Runs inside Google Apps Script (bundled into apps-script/Code.gs)
  * and unchanged in the tests (with an in-memory Host). The environment is injected through `Host`.
  */
-import { DATA_TABLES, TABLES, TableKey, allCols, def, fromSheet, toSheet } from './schema';
+import { parsePack, q6 } from './pack';
+import { DATA_TABLES, Dress, TABLES, TableKey, allCols, def, dressOf, fromSheet, toSheet } from './schema';
 import { parseDateTime, showDate, showDateTime } from './dates';
 import { itemTaxRate, parseRates } from './tax';
 import { sha256 } from './sha256';
 import { configSeed } from './seed';
 import { approversOf, routeFor } from './approval';
+import { SERVER_VERSION } from './version';
 import { lineKey, normBrand, sameBrand, stockKey } from './keys';
 import { DEFAULT_SCREENS, PREVIOUS_DEFAULT_SCREENS, parseScreens } from './screens';
 import { SAMPLE_USER_PREFIX, sampleData, sampleUsers } from './sample';
@@ -27,6 +29,9 @@ export interface Host {
   cacheRemove(key: string): void;
   saveFile(folderId: string, subfolder: string, name: string, mime: string, base64: string): { id: string; folderId: string };
   readFile(id: string): { name: string; mime: string; base64: string };
+  appendMany(name: string, rows: Record<string, any>[]): number;            // several new rows in one go; returns the first row index
+  dress(name: string, cols: Dress[]): void;                                // drop-downs, notes, hidden technical columns
+  updateMany(name: string, rows: { idx: number; row: Record<string, any> }[]): void;
   stamp(): string;                                 // changes whenever the spreadsheet changes (cheap check for "is there news?")
   bumpStamp(): void;
 }
@@ -92,13 +97,29 @@ class Db {
     if (i >= 0) { this.host.update(d.sheet, rows[i].__row, toSheet(d, e)); rows[i] = { ...e, __row: rows[i].__row }; }
     else rows.push({ ...e, __row: this.host.append(d.sheet, toSheet(d, e)) });
   }
+  /** Many rows of one table: new ones are written with one call, changed ones after a single read (a stock count or import would otherwise take minutes). */
+  putAll(k: TableKey, list: any[]) {
+    const d = def(k);
+    const rows = this.rows(k);
+    const at = new Map<string, number>(rows.map((r, i) => [r[d.id], i] as [string, number]));
+    const fresh: any[] = [], changed: { idx: number; row: Record<string, any> }[] = [];
+    for (const e of list) {
+      const i = at.get(e[d.id]);
+      if (i === undefined) fresh.push(e);
+      else { changed.push({ idx: rows[i].__row, row: toSheet(d, e) }); rows[i] = { ...e, __row: rows[i].__row }; }
+    }
+    if (changed.length) this.host.updateMany(d.sheet, changed);
+    if (fresh.length) { const first = this.host.appendMany(d.sheet, fresh.map(e => toSheet(d, e))); fresh.forEach((e, n) => rows.push({ ...e, __row: first + n })); }
+  }
   /** Add a brand-new row WITHOUT reading the table first (the Log is append-only and by far the biggest tab). */
   append(k: TableKey, e: any) { this.host.append(def(k).sheet, toSheet(def(k), e)); }
-  /** Rewrite a row that is already loaded (used to repair rows typed by hand). */
+  /** Rewrite one row that is already loaded. */
   touch(k: TableKey, row: any) { this.host.update(def(k).sheet, row.__row, toSheet(def(k), row)); }
+  /** Rewrite rows that are already loaded (used to complete rows typed by hand; 500 pasted rows must not take 500 trips). */
+  touchAll(k: TableKey, rows: any[]) { this.host.updateMany(def(k).sheet, rows.map(r => ({ idx: r.__row, row: toSheet(def(k), r) }))); }
 }
 
-const clean = (e: any) => { const { __row, ...rest } = e; return rest; };
+const clean = (e: any) => { const { __row, __bad, ...rest } = e; return rest; };
 const lc = (s: any) => String(s ?? '').trim().toLowerCase();
 const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
@@ -127,7 +148,10 @@ function permissionsFor(db: Db, role: string, level: number): string[] {
 
 function buildUser(db: Db, u: any): User {
   const roleRow = db.rows('roles').find(r => lc(r.role) === lc(u.role));
-  const level = u.level || roleRow?.level || 0;
+  const isAdmin = lc(u.role) === 'admin';
+  if (!roleRow && !isAdmin) throw new ApiError(u.role ? `The role "${u.role}" does not exist in the Roles tab. Ask the Admin to pick a valid role for this login.` : 'No role is set for this login. Ask the Admin to choose one in the Users tab.', 'AUTH');
+  // Access follows the ROLE only. The Level typed next to a person never adds rights (it once turned everybody with "5" into an Admin).
+  const level = isAdmin ? Math.max(ADMIN_LEVEL, roleRow?.level || 0) : roleRow!.level || 0;
   return {
     loginId: u.loginId, name: u.name || u.loginId, role: roleRow?.role || u.role, department: u.department || '', level, permissions: permissionsFor(db, u.role, level),
     screens: parseScreens(roleRow?.screens, roleRow?.role || u.role, level, ADMIN_LEVEL),
@@ -141,29 +165,37 @@ function login(host: Host, db: Db, req: any) {
   const failKey = 'fail:' + id;
   if (Number(host.cacheGet(failKey) || 0) >= MAX_FAILS) throw new ApiError('Too many wrong attempts. Try again in 15 minutes.', 'AUTH');
   const u = db.rows('users').find(r => lc(r.loginId) === id);
-  if (u && u.active && !u.password) throw new ApiError('No password has been set for this login yet. Ask the Admin to type one in the Users tab.', 'AUTH');
+  if (u && u.active && !String(u.password).trim()) throw new ApiError('No password has been set for this login yet. Ask the Admin to type one in the Users tab.', 'AUTH');
   let ok = false;
-  if (u && u.active && u.password) {
-    if (u.password.startsWith('sha256:')) ok = u.password === hashPw(u.loginId, pw);
-    else if (u.password === pw) {
+  if (u && u.password) {
+    // phones like to add a space after a word: accept the password with or without it
+    const tries = pw.trim() && pw.trim() !== pw ? [pw, pw.trim()] : [pw];
+    if (u.password.startsWith('sha256:')) ok = tries.some(p => u.password === hashPw(u.loginId, p));
+    else if (tries.indexOf(u.password) >= 0) {
       ok = true; // plain text typed into the Sheet: upgrade to a hash now
-      db.put('users', { ...u, password: hashPw(u.loginId, pw) });
+      db.put('users', { ...u, password: hashPw(u.loginId, u.password) });
     }
   }
   if (!ok) {
-    host.cachePut(failKey, String(Number(host.cacheGet(failKey) || 0) + 1), LOCK_SECONDS);
-    throw new ApiError('Wrong Login ID or password, or the account is inactive', 'AUTH');
+    const fails = Number(host.cacheGet(failKey) || 0) + 1;
+    host.cachePut(failKey, String(fails), LOCK_SECONDS);
+    const left = MAX_FAILS - fails;
+    throw new ApiError('Wrong Login ID or password.' + (left <= 0 ? ' This login is now locked for 15 minutes; the Admin can unlock it by setting a new password.' : left <= 2 ? ` ${left} more ${left === 1 ? 'try' : 'tries'} before it is locked for 15 minutes.` : ''), 'AUTH');
   }
   host.cacheRemove(failKey);
+  if (!u.active) throw new ApiError('This login is switched off. Ask the Admin to set Active to Yes.', 'AUTH');
+  const user = buildUser(db, u);
   const token = host.uuid().replace(/-/g, '') + host.uuid().replace(/-/g, '');
   host.cachePut('sess:' + token, u.loginId, SESSION_TTL);
-  return { token, user: buildUser(db, u) };
+  // The first screen's data comes with the login, so signing in takes one trip instead of two
+  return { token, user, ...(req.boot ? { boot: bootstrap(host, db, user, false) } : {}) };
 }
 
 function authenticate(host: Host, db: Db, token: any): User {
   const loginId = token ? host.cacheGet('sess:' + token) : null;
   const u = loginId && db.rows('users').find(r => r.loginId === loginId);
   if (!u || !u.active) throw new ApiError('Session expired. Please log in again.', 'AUTH');
+  host.cachePut('sess:' + token, u.loginId, SESSION_TTL); // stays signed in while the app is in use
   return buildUser(db, u);
 }
 
@@ -176,7 +208,7 @@ const signed = (r: any) => (r.type === 'IN' ? r.qty : r.type === 'OUT' ? -r.qty 
 
 function balances(db: Db): Record<string, number> {
   const b: Record<string, number> = {};
-  db.rows('stock').forEach(r => { if (r.itemId) { const k = stockKey(r.itemId, r.brand); b[k] = r2((b[k] || 0) + signed(r)); } });
+  db.rows('stock').forEach(r => { if (r.itemId) { const k = stockKey(r.itemId, r.brand); b[k] = q6((b[k] || 0) + signed(r)); } });
   return b;
 }
 
@@ -193,33 +225,81 @@ function monthsAgo(today: string, n: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-function repairHandTypedRows(host: Host, db: Db) {
-  const now = host.now();
-  const stamp = (r: any) => { r._v = (r._v || 0) + 1; r._at = now; r._by = 'sheet'; };
-  // Vendors / items typed straight into the Sheet get an ID
+/**
+ * The Sheet is the master: whatever a person types there is taken over. Rows typed, copied or changed by hand are completed here,
+ * and anything that cannot be understood is returned as a plain sentence (shown to the Admin) instead of being ignored silently.
+ */
+function repairHandTypedRows(host: Host, db: Db): string[] {
+  const now = host.now(), issues: string[] = [];
+  const changed: Partial<Record<TableKey, any[]>> = {};
+  const mark = (k: TableKey, r: any) => { r._v = (r._v || 0) + 1; r._at = now; r._by = 'sheet'; const l = changed[k] || (changed[k] = []); if (l.indexOf(r) < 0) l.push(r); };
+  const at = (k: TableKey, r: any) => `${def(k).sheet} row ${r.__row}`;
+
   for (const k of ['vendors', 'items'] as TableKey[]) {
-    const d = def(k);
-    const rows = db.rows(k);
+    const d = def(k), rows = db.rows(k), nameCol = k === 'items' ? 'itemName' : 'vendorName';
+    const byId = new Map<string, any>(), names = new Map<string, any>();
     let n = rows.reduce((m, r) => Math.max(m, Number(String(r[d.id]).replace(/\D/g, '')) || 0), 0);
-    rows.filter(r => !r[d.id] && r.name).forEach(r => { r[d.id] = d.autoId! + ++n; stamp(r); db.touch(k, r); });
+    for (const r of rows) {
+      const twin = r[d.id] && byId.get(r[d.id]);
+      if (twin) { // a row was copied together with its hidden ID: the copy becomes a new entry, the original keeps its history
+        const known = [...db.rows('prices'), ...(k === 'items' ? db.rows('stock') : db.rows('receipts'))].filter(x => x[k === 'items' ? 'itemId' : 'vendorId'] === r[d.id]).map(x => lc(x[nameCol]));
+        const copy = known.indexOf(lc(r.name)) >= 0 && known.indexOf(lc(twin.name)) < 0 ? twin : r;
+        if (copy === twin) byId.set(r[d.id], r);
+        copy[d.id] = '';
+      } else if (r[d.id]) byId.set(r[d.id], r);
+    }
+    for (const r of rows) {
+      if (!r.name) { issues.push(`${at(k, r)}: the name is empty.`); continue; }
+      if (!r[d.id]) { r[d.id] = d.autoId! + ++n; mark(k, r); }
+      const same = names.get(lc(r.name));
+      if (same) issues.push(`${at(k, r)}: “${r.name}” is also in row ${same.__row}. Keep one, or give them different names.`); else names.set(lc(r.name), r);
+    }
   }
-  // Prices: allow typing just Vendor Name + Item Name (+ price); fill in the IDs and keep the names current
   const vendors = db.rows('vendors'), items = db.rows('items');
+  const index = (rows: any[]) => { const id = new Map<string, any>(), name = new Map<string, any>(); rows.forEach(r => { if (r.id) id.set(r.id, r); if (r.name && !name.has(lc(r.name))) name.set(lc(r.name), r); }); return { id, name }; };
+  const V = index(vendors), I = index(items);
+  // The name a person sees wins over the hidden ID; a name that no longer exists (renamed vendor / item) is brought up to date from the ID.
+  const resolve = (x: ReturnType<typeof index>, id: string, name: string) => { const cur = x.id.get(id); return cur && lc(cur.name) === lc(name) ? cur : x.name.get(lc(name)) || cur; };
+  const keys = new Map<string, any>();
   for (const p of db.rows('prices')) {
-    let changed = false;
-    if (!p.vendorId && p.vendorName) { const v = vendors.find(x => lc(x.name) === lc(p.vendorName)); if (v) { p.vendorId = v.id; changed = true; } }
-    if (!p.itemId && p.itemName) { const i = items.find(x => lc(x.name) === lc(p.itemName)); if (i) { p.itemId = i.id; changed = true; } }
-    const v = vendors.find(x => x.id === p.vendorId), i = items.find(x => x.id === p.itemId);
-    if (v && p.vendorName !== v.name) { p.vendorName = v.name; changed = true; }
-    if (i && p.itemName !== i.name) { p.itemName = i.name; changed = true; }
-    const id = p.vendorId && p.itemId ? lineKey(p.vendorId, p.itemId, p.brand) : '';
-    if (id && p.id !== id) { p.id = id; changed = true; }
-    if (changed) { stamp(p); db.touch('prices', p); }
+    if (!p.vendorName && !p.itemName && !p.vendorId && !p.itemId) continue;
+    const v = resolve(V, p.vendorId, p.vendorName), i = resolve(I, p.itemId, p.itemName);
+    if (!v) { issues.push(`${at('prices', p)}: vendor “${p.vendorName}” is not in the Vendors tab.`); p.id = ''; continue; }
+    if (!i) { issues.push(`${at('prices', p)}: item “${p.itemName}” is not in the Items tab.`); p.id = ''; continue; }
+    const id = lineKey(v.id, i.id, p.brand);
+    const first = keys.get(id);
+    if (first) { issues.push(`${at('prices', p)}: same vendor, item and brand as row ${first.__row}. Row ${first.__row} is used; delete one.`); p.id = ''; continue; }
+    keys.set(id, p);
+    if (p.vendorId !== v.id || p.itemId !== i.id || p.vendorName !== v.name || p.itemName !== i.name || p.id !== id) { p.vendorId = v.id; p.itemId = i.id; p.vendorName = v.name; p.itemName = i.name; p.id = id; mark('prices', p); }
   }
+  // Stock corrections typed by hand (a copied row has the same Key: it is a new entry too)
+  const seen = new Set<string>(), gone = new Set<string>();
+  for (const r of db.rows('stock')) {
+    if (r.id && !seen.has(r.id)) { seen.add(r.id); if (!I.id.has(r.itemId)) gone.add(r.itemName || r.itemId); continue; }
+    if (!r.itemName && !r.qty) continue;
+    const i = I.name.get(lc(r.itemName));
+    r.id = ''; r.itemId = '';
+    if (!i) { issues.push(`${at('stock', r)}: item “${r.itemName}” is not in the Items tab.`); continue; }
+    if (!r.qty) { issues.push(`${at('stock', r)}: the quantity is empty.`); continue; }
+    r.type = /^out$/i.test(r.type) ? 'OUT' : 'ADJUST'; // goods receipts write IN; typed by hand it is a correction that adds
+    if (r.type === 'OUT') r.qty = Math.abs(r.qty);
+    r.id = host.uuid(); r.itemId = i.id; r.itemName = i.name; r.receiptId = ''; r.grnNo = ''; r.brand = normBrand(r.brand); r.date = r.date || now.slice(0, 10); r.by = r.by || 'sheet';
+    seen.add(r.id); mark('stock', r);
+  }
+  for (const i of items) if (i.name && i.pack && !parsePack(i.pack, i.unit)) issues.push(`${at('items', i)}: Pack Size “${i.pack}” is not understood. Write it like “1 roll = 25 mtr”, “1 drum = 25 kg” or “1 sheet = 48 x 72 inch”; one side must be the item's unit (${i.unit}).`);
+  gone.forEach(n => issues.push(`Items: “${n}” has stock entries but its row was deleted. Type the item again only if it is new; to hide an item set Active to No.`));
+  for (const u of db.rows('users')) if (u.loginId && lc(u.role) !== 'admin' && !db.rows('roles').some(r => lc(r.role) === lc(u.role))) issues.push(`${at('users', u)}: role “${u.role}” is not in the Roles tab.`);
+  for (const k of ['vendors', 'items', 'prices', 'stock', 'roles'] as TableKey[]) for (const r of db.rows(k)) if (r.__bad) issues.push(`${at(k, r)}: ${r.__bad.join(' and ')} must be a number.`);
+  // Text in a number column stays as typed until a person corrects it, so nothing they wrote is lost
+  (Object.keys(changed) as TableKey[]).forEach(k => { const ok = changed[k]!.filter(r => !r.__bad); if (ok.length) db.touchAll(k, ok); });
+  return issues;
 }
+export function tidy(host: Host) { for (const k of Object.keys(TABLES) as TableKey[]) host.dress(def(k).sheet, dressOf(k)); }
+/** Used by the menu inside the Sheet. */
+export function checkSheet(host: Host): string[] { const l = repairHandTypedRows(host, new Db(host)); host.bumpStamp(); return l; }
 
 function bootstrap(host: Host, db: Db, user: User, all: boolean) {
-  repairHandTypedRows(host, db);
+  const issues = repairHandTypedRows(host, db);
   const s = settingsOf(db);
   const recent = Math.max(1, Number(s.RecentMonths) || 6);
   const cutoff = monthsAgo(host.now().slice(0, 10), recent);
@@ -245,7 +325,7 @@ function bootstrap(host: Host, db: Db, user: User, all: boolean) {
   const settledReceipt = (r: any) => r.accepted && (paid.get(r.id) || 0) >= r.payable - 0.01;
   const settledPO = (po: any) => {
     const ls = linesByPO.get(po.id) || [];
-    return po.status === 'Sent to Vendor' && ls.length > 0 && ls.every(l => (inQty.get(lineKey(po.id, l.itemId, l.brand)) || 0) >= l.qty)
+    return po.status === 'Sent to Vendor' && ls.length > 0 && ls.every(l => (inQty.get(lineKey(po.id, l.itemId, l.brand)) || 0) >= l.qty - 1e-6)
       && (receiptsByPO.get(po.id) || []).every(settledReceipt);
   };
   const poIn = new Set(pos.filter(p => all || p.date >= cutoff || !settledPO(p)).map(p => p.id));
@@ -253,9 +333,9 @@ function bootstrap(host: Host, db: Db, user: User, all: boolean) {
   const stockOut = stock.filter(x => (x.type === 'IN' ? rcIn.has(x.receiptId) : all || x.date >= cutoff));
   const full = balances(db);
   const shown: Record<string, number> = {};
-  stockOut.forEach(x => { const k = stockKey(x.itemId, x.brand); shown[k] = r2((shown[k] || 0) + signed(x)); });
+  stockOut.forEach(x => { const k = stockKey(x.itemId, x.brand); shown[k] = q6((shown[k] || 0) + signed(x)); });
   const stockBase: Record<string, number> = {};
-  Object.keys(full).forEach(k => { stockBase[k] = r2(full[k] - (shown[k] || 0)); });
+  Object.keys(full).forEach(k => { stockBase[k] = q6(full[k] - (shown[k] || 0)); });
 
   const data: Record<string, any[]> = {
     items: db.rows('items').filter(r => r.id).map(clean),
@@ -279,6 +359,8 @@ function bootstrap(host: Host, db: Db, user: User, all: boolean) {
     partial: !all && (poIn.size < pos.length || rcIn.size < receipts.length || stockOut.length < stock.length),
     cutoff,
     stamp: host.stamp(),
+    server: SERVER_VERSION,
+    ...(user.permissions.indexOf('master.manage') >= 0 && issues.length ? { issues: issues.slice(0, 50) } : {}),
   };
 }
 
@@ -410,7 +492,7 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
       if (pl.price !== s.price) bad('Receipt price must equal the PO price');
       const it = db.find('items', s.itemId);
       if (s.taxRate !== itemTaxRate(it && it.tax, parseRates(settingsOf(db).TaxRates))) bad('Tax % comes from the Items tab and cannot be changed here', 'ERROR');
-      if (!(s.qty > 0) || s.qty > pl.qty - receivedQty(db, po.id, s.itemId, s.brand) + 1e-9) bad('Received quantity is more than the pending PO quantity', 'ERROR');
+      if (!(s.qty > 0) || s.qty > pl.qty - receivedQty(db, po.id, s.itemId, s.brand) + 1e-6) bad('Received quantity is more than the pending PO quantity', 'ERROR');
       sub += s.qty * s.price; tax += (s.qty * s.price * s.taxRate) / 100;
     }
     const tol = Number(settingsOf(db).InvoiceTolerance || 1);
@@ -468,7 +550,7 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
         if (s.type !== 'OUT' || !(s.qty > 0) || !s.toDept) bad('Enter quantity and who the stock is issued to', 'ERROR');
         const k = stockKey(s.itemId, s.brand);
         out[k] = (out[k] || 0) + s.qty;
-        if (out[k] > (bal[k] || 0) + 1e-9) bad(`Only ${bal[k] || 0} ${item.unit} of ${item.name}${normBrand(s.brand) ? ' (' + normBrand(s.brand) + ')' : ''} in stock`, 'ERROR');
+        if (out[k] > (bal[k] || 0) + 1e-6) bad(`Only ${bal[k] || 0} ${item.unit} of ${item.name}${normBrand(s.brand) ? ' (' + normBrand(s.brand) + ')' : ''} in stock`, 'ERROR');
       } else if (s.type !== 'ADJUST' || !s.qty || !s.note) bad('Adjustments need a quantity (+/-) and a reason', 'ERROR');
       if (s.price && user.permissions.indexOf('master.manage') < 0) bad('Stock prices are picked automatically (FIFO); only the quantity can be entered', 'ERROR');
     }
@@ -544,6 +626,8 @@ function commit(host: Host, db: Db, user: User, name: string, rawOps: any[], not
   const applied: { table: TableKey; row: any }[] = [];
   const deleted: { table: TableKey; id: string }[] = [];
   for (const table of APPLY_ORDER) {
+    const bulk = ops.length > 5 && (table === 'stock' || table === 'items'); // nothing numbers these rows one by one
+    const queue: any[] = [];
     for (const o of ops) {
       if (o.table !== table || o.t !== 'upsert') continue;
       const d = def(table);
@@ -560,9 +644,10 @@ function commit(host: Host, db: Db, user: User, name: string, rawOps: any[], not
       if (table === 'stock') e.by = user.name;
       if (table === 'poLines' && o.row.queryStatus === 'Open') e.queryBy = user.name;
       fillNames(db, table, e, v);
-      db.put(table, e);
+      if (bulk) queue.push(e); else db.put(table, e);
       applied.push({ table, row: clean(e) });
     }
+    if (queue.length) db.putAll(table, queue);
   }
   for (const o of ops) {
     if (o.t !== 'delete') continue;
@@ -606,12 +691,12 @@ function upload(host: Host, db: Db, user: User, req: any) {
 
 // ---------------------------------------------------------------- users (admin)
 function usersList(db: Db) {
-  return { users: db.rows('users').map(u => ({ loginId: u.loginId, name: u.name, role: u.role, department: u.department, level: u.level, reportsTo: u.reportsTo, active: u.active })), roles: db.rows('roles').map(r => ({ role: r.role, level: r.level })) };
+  return { users: db.rows('users').map(u => ({ hasPassword: !!String(u.password).trim(), loginId: u.loginId, name: u.name, role: u.role, department: u.department, level: u.level, reportsTo: u.reportsTo, active: u.active })), roles: db.rows('roles').map(r => ({ role: r.role, level: r.level })) };
 }
 
 const text100 = (s: any) => { const v = String(s ?? '').slice(0, 100); return /^[=+@]/.test(v) ? ' ' + v : v; };
 
-function usersSave(db: Db, req: any) {
+function usersSave(host: Host, db: Db, req: any) {
   const u = req.user || {};
   const id = String(u.loginId || '').trim();
   if (!/^[A-Za-z0-9._-]{3,30}$/.test(id)) throw new ApiError('Login ID: 3-30 letters, numbers, . _ -');
@@ -624,6 +709,7 @@ function usersSave(db: Db, req: any) {
     name: text100(u.name), role: text100(u.role), department: text100(u.department), level: Number(u.level) || 0,
     reportsTo: text100(u.reportsTo), active: u.active !== false,
   });
+  if (u.password) host.cacheRemove('fail:' + lc(id)); // a new password also unlocks the login
 }
 
 function changePassword(db: Db, user: User, req: any) {
@@ -637,13 +723,13 @@ function changePassword(db: Db, user: User, req: any) {
 export function handle(host: Host, req: any): any {
   try {
     if (!req || typeof req !== 'object') throw new ApiError('Bad request');
-    if (req.action === 'ping') return { ok: true, pong: true };
+    if (req.action === 'ping') return { ok: true, pong: true, server: SERVER_VERSION };
     if (!host.read(TABLES.users.sheet).length) throw new ApiError('The Sheet is not set up yet. Run setup() in Apps Script first.', 'SETUP');
     const fresh = () => new Db(host);
     switch (req.action) {
       case 'login': return { ok: true, ...host.withLock(() => login(host, fresh(), req)) };
       case 'logout': host.cacheRemove('sess:' + req.token); return { ok: true };
-      case 'stamp': { if (!host.cacheGet('sess:' + req.token)) throw new ApiError('Session expired. Please log in again.', 'AUTH'); return { ok: true, stamp: host.stamp() }; }
+      case 'stamp': { const who = host.cacheGet('sess:' + req.token); if (!who) throw new ApiError('Session expired. Please log in again.', 'AUTH'); host.cachePut('sess:' + req.token, who, SESSION_TTL); return { ok: true, stamp: host.stamp() }; }
       case 'bootstrap': return { ok: true, ...host.withLock(() => { const d = fresh(); return bootstrap(host, d, authenticate(host, d, req.token), !!req.all); }) };
       case 'commit': return { ok: true, ...host.withLock(() => { const d = fresh(); return commit(host, d, authenticate(host, d, req.token), String(req.name), req.ops, req.note); }) };
       case 'history': { const d = fresh(); authenticate(host, d, req.token); return { ok: true, ...history(d, String(req.ref)) }; }
@@ -653,7 +739,7 @@ export function handle(host: Host, req: any): any {
       case 'users.list': { const d = fresh(); const u = authenticate(host, d, req.token); need(u, 'users.manage'); return { ok: true, ...usersList(d) }; }
       case 'users.save': return host.withLock(() => {
         const d = fresh();
-        const u = authenticate(host, d, req.token); need(u, 'users.manage'); usersSave(d, req);
+        const u = authenticate(host, d, req.token); need(u, 'users.manage'); usersSave(host, d, req);
         d.append('log', { id: host.uuid(), time: host.now(), user: u.name, role: u.role, action: 'users.save', event: '', ref: '', detail: 'user ' + String(req.user?.loginId) });
         host.bumpStamp();
         return { ok: true, ...usersList(d) };
@@ -770,6 +856,7 @@ export function setup(host: Host, extra?: Partial<Record<TableKey, any[]>>): str
   mergeCaHoIntoAdmin(host);
   fillDefaultScreens(host);
   standardiseDates(host);
+  tidy(host);
   return 'Setup complete.';
 }
 

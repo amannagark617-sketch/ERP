@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import { actions, uploadFile, useAuth, useStore } from '../store';
 import { advanceAvailable, computeReceipt, itemName, itemTax, lineName, pendingQty, receivedQty, sameLine, stockOnHand, vendorOf } from '../domain';
-import { Card, DateInput, Field, FileInput, Link, go, run } from '../ui';
+import { Card, DateInput, Field, FileInput, Link, go, run, Table, toast } from '../ui';
+import { QtyHelp } from '../QtyHelp';
+import { q6 } from '../shared/pack';
 import Scanner, { ScanResult } from '../Scanner';
 import { matchScan, resolveScan } from '../scan';
-import { inr, num, round2, today } from '../utils';
+import { fmtDate, inr, num, round2, today } from '../utils';
 
 interface Row { itemId: string; brand: string; selected: boolean; qty: number; poQty: number; tax: number }
 
@@ -60,19 +62,19 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
     if (left.length > 1) { setChoice(left.map(r => rows.indexOf(r))); return { ok: true, text: 'This code is used for more than one brand on the PO – choose which one below' }; }
     return addScanned(rows.indexOf(left[0] ?? on[0]));
   };
-  const after = (r: Row) => Math.max(0, round2(pendingNow(r) - (r.selected ? r.qty : 0)));
+  const after = (r: Row) => Math.max(0, q6(pendingNow(r) - (r.selected ? r.qty : 0)));
 
   const picked = rows.filter(r => r.selected && r.qty > 0);
   const totals = computeReceipt(picked.map(r => ({ qty: r.qty, price: price(r), taxRate: r.tax })));
   const advance = Math.min(totals.grandTotal, advanceAvailable(s, po.id));
   const invTotal = totals.grandTotal; // the total is always calculated from PO price x received quantity
   const open = rows.filter(r => pendingNow(r) > 0);
-  const stillQty = rows.reduce((a, r) => a + after(r), 0);
+  const stillQty = q6(rows.reduce((a, r) => a + after(r), 0));
   const stillValue = round2(rows.reduce((a, r) => a + after(r) * price(r), 0));
   const short = picked.filter(r => after(r) > 0);
 
   const submit = async () => {
-    if (!invoiceNo.trim()) { alert('Enter the invoice / challan number from the vendor’s paper'); return; }
+    if (!invoiceNo.trim()) { toast('Enter the invoice / challan number from the vendor’s paper', true); return; }
     setSaving(true);
     let grn = '';
     const ok = await run(async () => {
@@ -88,8 +90,8 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
     if (onDone) onDone(grn); else go(`/pos/${po.id}`);
   };
   const refer = async (r: Row) => {
-    if (!queryNote.trim()) { alert('Describe the price difference first'); return; }
-    if (await run(() => actions.raiseQuery(po.id, { itemId: r.itemId, brand: r.brand }, queryNote.trim()))) alert('Referred to the Admin.');
+    if (!queryNote.trim()) { toast('Describe the price difference first', true); return; }
+    if (await run(() => actions.raiseQuery(po.id, { itemId: r.itemId, brand: r.brand }, queryNote.trim()), 'Sent to the Admin')) setQueryNote('');
   };
 
   const body = (
@@ -107,7 +109,7 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
         </span>
       </div>
 
-      <div className="tablewrap"><table className="recv">
+      <Table><table className="recv">
         <thead><tr>
           <th></th><th>Item</th><th className="r">Ordered</th><th className="r">Already in</th><th className="r">Pending</th><th>Received now</th>
           <th className="r">Short</th><th className="r">In stock → after</th><th>Tax</th><th className="r">Amount</th>
@@ -121,25 +123,29 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
               <td><input type="checkbox" className="big" checked={r.selected} disabled={done && !mismatch}
                 onChange={e => (e.target.checked ? setQty(i, pend) : setQty(i, 0))} aria-label={`Received ${lineName(s, r)}`} /></td>
               <td><b>{itemName(s, r.itemId)}</b>{r.brand && <span className="brandtag">{r.brand}</span>}<div className="mut" style={{ fontSize: 12 }}>@ {inr(price(r))}</div></td>
-              <td className="r">{mismatch ? <input type="number" min={0} style={{ width: 70 }} value={r.poQty} onChange={e => set(i, { poQty: +e.target.value })} /> : r.poQty}</td>
-              <td className="r">{receivedQty(s, po.id, r.itemId, r.brand)}</td>
-              <td className="r"><b>{pend}</b></td>
+              <td className="r">{mismatch ? <input type="number" min={0} style={{ width: 70 }} value={r.poQty} onChange={e => set(i, { poQty: +e.target.value })} /> : <>{num(r.poQty)} <span className="mut small">{s.items.find(x => x.id === r.itemId)?.unit}</span></>}</td>
+              <td className="r">{num(receivedQty(s, po.id, r.itemId, r.brand))}</td>
+              <td className="r"><b>{num(pend)}</b></td>
               <td>{done ? <span className="ok">complete</span> : (
                 <span className="stepper">
                   <button type="button" onClick={() => setQty(i, r.qty - 1)} aria-label="less">−</button>
-                  <input type="number" min={0} max={mismatch ? undefined : pend} value={r.qty || ''} placeholder="0" onChange={e => setQty(i, +e.target.value)} />
+                  <input type="number" step="any" inputMode="decimal" min={0} max={mismatch ? undefined : pend} value={r.qty || ''} placeholder="0" onChange={e => setQty(i, +e.target.value)} />
                   <button type="button" onClick={() => setQty(i, r.qty + 1)} aria-label="more">+</button>
                   <button type="button" className="full" onClick={() => setQty(i, pend)} title="Received the full pending quantity">All</button>
+                  <QtyHelp item={s.items.find(x => x.id === r.itemId)} onQty={q => {
+                    if (q > pend && !mismatch) { setMore(true); toast(`${num(q)} is more than the ${num(pend)} still pending. If the vendor sent extra, tick “PO and invoice do not match” below and correct the ordered quantity.`, true); }
+                    setQty(i, q);
+                  }} />
                 </span>
               )}</td>
-              <td className="r">{done ? '—' : after(r) > 0 ? <span className="bad"><b>{after(r)}</b><div style={{ fontSize: 12 }}>{inr(after(r) * price(r))}</div></span> : <span className="ok">0</span>}</td>
+              <td className="r">{done ? '—' : after(r) > 0 ? <span className="bad"><b>{num(after(r))}</b><div style={{ fontSize: 12 }}>{inr(after(r) * price(r))}</div></span> : <span className="ok">0</span>}</td>
               <td className="r mut">{num(have)} → <b style={{ color: 'var(--ink)' }}>{num(have + (r.selected ? r.qty : 0))}</b></td>
               <td className="mut">{r.tax}%</td>
               <td className="r">{r.selected ? inr(r.qty * price(r)) : '—'}</td>
             </tr>
           );
         })}</tbody>
-      </table></div>
+      </table></Table>
 
       {mismatch && (
         <div className="note" style={{ marginTop: 12 }}>
@@ -153,7 +159,7 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
 
       <div className={'recv-sum ' + (stillQty > 0 && picked.length ? 'short' : '')}>
         {picked.length === 0 ? <span className="mut">Tick the items that arrived (or press “Everything arrived in full”).</span> : stillQty > 0 ? (
-          <span><b>{short.length || ''}</b> {short.length ? `item(s) came short – ` : ''}<b>{stillQty}</b> unit(s) stay <b>pending from {vendor.name}</b> · <b>{inr(stillValue)}</b> before tax. The PO stays open for them.</span>
+          <span><b>{short.length || ''}</b> {short.length ? `item(s) came short – ` : ''}<b>{num(stillQty)}</b> unit(s) stay <b>pending from {vendor.name}</b> · <b>{inr(stillValue)}</b> before tax. The PO stays open for them.</span>
         ) : <span className="ok"><b>Complete:</b> this receipt covers everything pending on the PO.</span>}
         <span className="recv-total">Received: <b>{inr(totals.grandTotal)}</b> <span className="mut">(tax {inr(totals.taxTotal)}{advance > 0 && sees('Accounts') ? `, advance adjusted ${inr(advance)} → payable ${inr(totals.grandTotal - advance)}` : ''})</span></span>
       </div>
@@ -177,8 +183,8 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
   if (inline) return <div className="recv-inline">{body}</div>;
   return (
     <>
-      <div className="row" style={{ justifyContent: 'space-between' }}><h2>Receive goods – {po.poNo}</h2><Link to="/receipts">← Back</Link></div>
-      <p className="mut">{vendor.name} · Expected {po.expectedDate}</p>
+      <div className="page-h"><h2>Receive goods – {po.poNo}</h2><Link to="/receipts" className="btn sm">Back</Link></div>
+      <p className="mut">{vendor.name} · Expected {fmtDate(po.expectedDate)}</p>
       <Card>{body}</Card>
     </>
   );

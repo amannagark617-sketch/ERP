@@ -32,7 +32,7 @@ export const TABLES = {
     sheet: 'Users', id: 'loginId', kind: 'config', color: ACCESS,
     cols: [
       c('loginId', 'Login ID'), c('password', 'Password'), c('name', 'Full Name'), c('role', 'Role'), c('department', 'Department'),
-      c('level', 'Level', 'num'), c('reportsTo', 'Reports To (Login ID)'), c('active', 'Active (Yes/No)', 'bool'),
+      c('level', 'Level', 'num'), c('reportsTo', 'Reports To (Login ID)'), c('active', 'Active (Yes/No)', 'bool', true),
     ],
   },
   roles: {
@@ -63,7 +63,8 @@ export const TABLES = {
   items: {
     sheet: 'Items', id: 'id', kind: 'data', color: MASTER, autoId: 'I',
     cols: [
-      c('id', 'Item ID'), c('name', 'Item Name'), c('unit', 'Unit'), c('category', 'Category'),
+      c('id', 'Item ID'), c('name', 'Item Name'), c('code', 'Item Code'), c('group', 'Group'), c('category', 'Category'), c('unit', 'Unit'),
+      c('pack', 'Pack Size'), c('dailyUse', 'Daily Use', 'num'), c('leadDays', 'Lead Time (days)', 'num'), c('safety', 'Safety Factor', 'num'),
       c('minStock', 'Min Stock (low-stock alert)', 'num'), c('tax', 'Tax % (blank = standard rate)'), c('barcode', 'Barcodes (optional, comma separated)'), c('active', 'Active (Yes/No)', 'bool', true),
     ],
   },
@@ -131,6 +132,46 @@ export const DATA_TABLES = (Object.keys(TABLES) as TableKey[]).filter(k => TABLE
 export const def = (k: TableKey): TableDef => TABLES[k] as TableDef;
 export const allCols = (d: TableDef): Col[] => (d.kind === 'data' ? [...d.cols, ...SYSTEM_COLS] : d.cols);
 
+/** How a tab looks for the person editing it: drop-downs, a note on the heading, and technical columns out of sight. */
+export interface Dress { header: string; hide?: boolean; auto?: boolean; note?: string; list?: string[]; from?: [string, string]; money?: boolean; num?: boolean; width?: number }
+const HIDDEN: Partial<Record<TableKey, string[]>> = {
+  users: ['level', 'reportsTo'], vendors: ['id'], items: ['id'], prices: ['id', 'vendorId', 'itemId'],
+  pos: ['route', 'step', 'sentTo', 'poFile', 'vendorId', 'id'], poLines: ['queryStatus', 'queryBy', 'poId', 'itemId', 'id'],
+  receipts: ['invoiceFile', 'poId', 'vendorId', 'id'], payments: ['screenshot', 'poId', 'receiptId', 'id'], stock: ['itemId', 'receiptId', 'id'], log: ['ref', 'id'],
+};
+const NOTES: Partial<Record<TableKey, Record<string, string>>> = {
+  users: { loginId: 'Any short name, e.g. store1. Type a new row to add a person.', password: 'Type the password here. After the first sign-in it turns into a long code: that is normal and keeps it secret. To change it, type a new one over it.', role: 'Pick from the list. It decides what the person sees and may do.', active: 'No = cannot sign in.' },
+  roles: { screens: 'Menu entries for this role, with commas between them.', approvesAbove: 'Approves POs above this amount. Blank = does not approve.', cAdjust: 'Yes = may count stock and correct it.' },
+  settings: { value: 'Change only this column.' },
+  vendors: { name: 'To add a vendor, just type in the next empty row.', active: 'No = hidden in the app. Use this instead of deleting the row.' },
+  items: {
+    name: 'To add an item, just type in the next empty row. You may also rename an item here.', code: 'Your own code. Optional.', group: 'e.g. Domestic, OKIN, La-Z-Boy', dailyUse: 'How much is used per day. Leave blank and the app works it out from what is issued.',
+    unit: 'The unit you pay for. Stock and price are always in this unit.', pack: 'Optional, for things bought in one unit and used in another. Examples: 1 roll = 25 mtr   or   1 drum = 25 kg   or   1 sheet = 48 x 72 inch',
+    leadDays: 'Days from ordering to delivery.', safety: 'Blank = 1. Maximum stock = daily use x lead time x safety factor.', minStock: 'The app warns when stock falls to this quantity.', tax: 'Blank = standard rate.',
+    barcode: 'Codes printed on the product, with commas between them.', active: 'No = hidden in the app. Use this instead of deleting the row.',
+  },
+  prices: { vendorName: 'Pick from the list.', itemName: 'Pick from the list.', brand: 'Leave blank if there is no brand.', price: 'One row for each vendor, item and brand. POs already made keep their old price.' },
+  stock: { itemName: 'You can type a correction in the next empty row: Date, Item, Quantity and a Note.', type: 'Blank or ADJUST = correction. OUT = issued. IN is written by goods receipts.', qty: 'For a correction: plus adds, minus removes.', price: 'Only for opening stock or corrections that add. Purchases take the PO price.' },
+};
+const LISTS: Partial<Record<TableKey, Record<string, string[] | [string, string, 'from']>>> = {
+  users: { role: ['Roles', 'Role', 'from'] },
+  vendors: { msmeType: ['Micro', 'Small', 'Medium'] },
+  items: { group: ['Items', 'Group', 'from'], category: ['Items', 'Category', 'from'], unit: ['pcs', 'mtr', 'kg', 'set', 'pkt', 'roll', 'box', 'sheet', 'ltr', 'bundle', 'drum', 'pair'] },
+  prices: { vendorName: ['Vendors', 'Vendor Name', 'from'], itemName: ['Items', 'Item Name', 'from'] },
+  stock: { itemName: ['Items', 'Item Name', 'from'], type: ['ADJUST', 'OUT', 'IN'] },
+};
+const WIDE = /name|terms|address|description|meaning|screens|note|detail|^value$/i;
+export function dressOf(k: TableKey): Dress[] {
+  return allCols(def(k)).map(col => {
+    const l = LISTS[k]?.[col.key];
+    return {
+      header: col.header, note: NOTES[k]?.[col.key], hide: col.key.charAt(0) === '_' || (HIDDEN[k] || []).indexOf(col.key) >= 0,
+      list: col.type === 'bool' ? ['Yes', 'No'] : l && l[2] !== 'from' ? (l as string[]) : undefined, from: l && l[2] === 'from' ? [l[0], l[1]] as [string, string] : undefined,
+      num: col.type === 'num', money: col.type === 'num' && /price|amount|total|payable|^tax$|adjusted|above/i.test(col.key), width: WIDE.test(col.key) || (k === 'poLines' && col.key === 'itemName') ? 240 : 120,
+    };
+  });
+}
+
 const truthy = (v: any) => v === true || /^(yes|y|true|1)$/i.test(String(v ?? '').trim());
 
 /** Sheet row (header → cell) → entity (key → typed value) */
@@ -139,7 +180,11 @@ export function fromSheet(d: TableDef, raw: Record<string, any>): any {
   for (const col of allCols(d)) {
     const v = raw[col.header];
     const blank = v === '' || v == null;
-    if (col.type === 'num') e[col.key] = blank ? 0 : Number(v) || 0;
+    if (col.type === 'num') {
+      const n = blank ? 0 : typeof v === 'number' ? v : Number(String(v).replace(/₹|rs\.?|[,\s]/gi, '')); // "Rs 1,250" typed by hand is fine
+      if (Number.isNaN(n)) (e.__bad = e.__bad || []).push(col.header);
+      e[col.key] = n || 0;
+    }
     else if (col.type === 'date') e[col.key] = blank ? '' : parseDate(v);
     else if (col.type === 'datetime') e[col.key] = blank ? '' : parseDateTime(v);
     else if (col.type === 'bool') e[col.key] = blank && col.dflt ? true : truthy(v);

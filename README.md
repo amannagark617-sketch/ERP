@@ -27,7 +27,7 @@ Tab colours tell you what to touch: **orange = access/settings**, **green = mast
 | `Roles` | ✏️ | One row per role (five to start with): its **level**, **"Approves POs above Rs"**, and a Yes/No column for each thing it may do (create POs, pay advances, receive goods, issue stock, adjust stock, accept invoices & pay, manage vendors/items/prices, manage users) |
 | `Settings` | ✏️ | Company name, MSME max days (45), tax rates (`0,5,18`), invoice tolerance, how many months of settled history the app loads |
 | `Vendors` | ✏️ | Name, contact, email/WhatsApp, **MSME**, **MSME type**, **Udyam No**, GSTIN, PAN, address, payment terms, bank details, Active |
-| `Items` | ✏️ | Item name, unit, category, min-stock alert, Active |
+| `Items` | ✏️ | Item name, code, group, category, unit, **Pack Size**, daily use, lead time, safety factor, min stock, Active |
 | `Prices` | ✏️ | **One row per vendor + item + brand**: who sells what, in which **Brand**, at what price. Same vendor, same item, two brands = two rows |
 | `PurchaseOrders`, `POLines` | app | Every PO and its items |
 | `Receipts` | app | Goods received + invoice (also holds *old pending balances* as type "Opening") |
@@ -36,7 +36,14 @@ Tab colours tell you what to touch: **orange = access/settings**, **green = mast
 | `Log` | app | Who did what, when (also the PO history shown in the app) |
 
 Columns are matched by **header name**: you may re-order columns or add your own extra ones (notes, pivots, charts). Don't rename or delete existing headers.
-Dates are `yyyy-mm-dd`. After editing the Sheet by hand press **↻ Refresh** in the app (it also notices changes by itself within ~30 s).
+
+**Editing by hand is safe.** `setup` adds drop-downs, a note on every heading (hover to read it) and hides the technical columns.
+- New item, vendor or price: type in the next empty row; the ID is filled in by itself. Copying a row works too.
+- Renamed an item or vendor? Its price rows follow. The *name* you see is what counts, not the hidden ID.
+- Stock correction: in the `Stock` tab type Date, Item, Quantity (minus = remove) and a Note in the next empty row.
+- Menu **Little Nap → Check for mistakes** lists anything the app cannot understand (the Admin also sees it on the Dashboard). **Tidy up tabs and drop-downs** restores the layout.
+
+After editing the Sheet by hand press **↻ Refresh** in the app (it also notices changes by itself within ~30 s).
 
 ---
 
@@ -95,7 +102,7 @@ Never run that function once real data is in.
 
 ### Step 8 – First use
 1. Log in as `admin` → **Items & Prices** → **+ New item**; **Vendors** → **+ New vendor** (MSME, Udyam, GSTIN, bank, and its price list).
-2. Stock already in the factory? **Stock → Adjust stock** (reason "Opening stock") – one line per item. Bills from before the app? **Accounts → Add an old pending balance**.
+2. Stock already in the factory? **Items & Prices → Import from Excel** (names, units, levels, opening quantity and price in one go), or Stock → Count. Bills from before the app? **Accounts → Add an old pending balance**.
 3. Log in as Purchase → **New PO**. The flow is live.
 
 ### Updating an existing install to a newer version
@@ -126,8 +133,8 @@ Nothing real is lost – just start clean. Easiest (keeps your Web app URL):
 | **Get the PO as a PDF** | Open the PO → **⬇ Download PO (PDF)**. Works at every stage; until the PO is approved the PDF carries a red *DRAFT – not for issue* watermark. When you press **Mark sent**, the exact PDF is also saved in Drive and linked on the PO ("PO copy sent") |
 | **Change the standard terms or the signature text on every PO** | `Settings` tab → `PoTerms` (use `|` between points) and `PoSignatory` |
 | **Receive goods** | Goods Receipt → pick the PO → enter invoice → saved as **Stock IN** automatically |
-| **Issue material to production** | Stock → **Issue stock** (item, qty, department/purpose). Can't issue more than is on hand |
-| **Fix a stock count** | Stock → **Adjust stock** (needs a reason; only roles with *Adjust Stock*) |
+| **Issue material to production** | Stock → **Issue** (find or scan the items, quantity, department). Can't issue more than is on hand |
+| **Fix a stock count** | Stock → **Count**: type what is on the shelf, the app books the differences (only roles with *Adjust Stock*) |
 | **Add a person** | Users & Access (or a row in the `Users` tab) |
 | **Change who approves, or the Rs 10 Lac limit** | `Roles` tab → column *Approves POs above Rs* (Factory Head `0`, Admin `1000000`; blank = not an approver) |
 | **Give a role a new power** | `Roles` tab → put **Yes** in that role's column |
@@ -186,12 +193,33 @@ Anything short stays **pending with the vendor**:
 - The PO becomes *Partially Received*, shows pending quantity **and pending value** on every line, and stays open until the balance arrives (a later receipt can complete it).
 - Goods can be received against any **approved** PO straight away – Purchase does not have to mark it as sent first. Receiving an approved-but-unsent PO marks it "Sent to Vendor – Received directly" (shown in the history). Nothing else on the PO can change.
 
+## Leather, fabric, foam, glue: bought in one unit, used in another
+Every item has **one** stock unit: the one you pay for (metre, sheet, drum). **Pack Size** says what one pack holds; the app converts, so stock and FIFO cost stay right.
+
+| Material | Unit | Pack Size | In | Out |
+|---|---|---|---|---|
+| Fabric / leatherette | mtr | `1 roll = 25 mtr` | *In roll*: 3 rolls, or real lengths `25 + 23.5 + 24` | metres |
+| Leather hides | sq ft | (blank) | *Add up*: the size of each hide `42 + 38.5 + 40` | sq ft |
+| Foam / ply sheets | sheet | `1 sheet = 48 x 72 inch` | sheets | *Cut size*: 3 pieces of 24 × 36 = 0.75 sheet |
+| Glue, screws | drum, pkt | `1 drum = 25 kg` | drums | *In kg*: 5 kg = 0.2 drum |
+
+- To order rounds up to whole rolls or boxes. The PO shows both (`75 mtr`, 3 roll x 25).
+- *Cut size* counts the area of the pieces. Issue scrap separately to **Cutting waste**. A usable piece that comes back: Stock → Count → *Returned from production*.
+- More metres arrived than ordered? Tick *PO and invoice do not match* on the receipt.
+
+## Stock levels
+Maximum = daily use × lead time × safety factor. Under 33 % = order now, up to 66 % = running down, above 100 % = too much. Daily use left blank is worked out from the last 90 days of issues.
+**To order** groups what is low under the cheapest vendor; *Make PO* opens a PO that is already filled in. **Reports**: in and out, consumption, not moving (30 / 60 / 90 / 180 days), value by group; all can be saved for Excel.
+
+## On the phone
+Open the app's link in Chrome → **Install app** (iPhone: Safari → Share → *Add to Home Screen*). Users & Access → **Copy staff link** gives a link that connects a new device by itself. For iPhones put the URL into `src/serverUrl.ts` (Step 6), because the installed app there does not share Safari's settings.
+
 ## Scanner
 Scanning only says **which item** it is and counts quantity. Prices are never scanned or typed (FIFO / PO price as always).
 - **What can scan:** a USB or Bluetooth barcode scanner (plug in, click the scan box, scan), or the phone / laptop **camera** (*Scan with camera*; the app must be opened on its https:// address and the camera allowed).
 - **Goods in:** Goods Receipt → *Check items* → scan each piece. Every scan adds 1 to that PO line, never more than what is pending. An item that is not on the PO is refused with a low beep.
-- **Goods out:** Stock → *Scan to issue stock* → scan everything that leaves, correct quantities if needed, choose the department, **Issue**. All lines are saved together or not at all.
-- **Labels:** Stock → *Print scan labels* makes a PDF of QR stickers (A4 sheets, 24 labels of 70 × 37 mm, print at 100%). The label carries the item and brand, not the price.
+- **Goods out:** Stock → *Issue* → scan everything that leaves, correct quantities if needed, choose the department, **Issue**. All lines are saved together or not at all.
+- **Labels:** Stock → *Labels* makes a PDF of QR stickers (A4 sheets, 24 labels of 70 × 37 mm, print at 100%). The label carries the item and brand, not the price.
 - **Barcodes already on the product:** the Admin adds them once under Items & Prices → Edit → *Edit item details* → *Barcodes* (or in the `Items` tab column **Barcodes**). Several: separate with commas. Only for one brand: `8901234567890=Kurlon`.
 - With the camera, the same code is counted again only after it has been out of view for about 1.5 seconds, so one piece is not counted twice. For large quantities scan once and type the number.
 - If a brand is renamed, print new labels for it.
@@ -230,7 +258,7 @@ Every login gets only the screens, dashboard tiles and figures it needs. The men
 
 | Role | Default menu | Notes |
 |---|---|---|
-| Admin | everything | Level 5+ always sees all screens |
+| Admin | everything | The *Role* decides; the Level typed in the Users tab gives no extra rights |
 | Factory Head | Dashboard, Purchase Orders, Stock | approves POs |
 | Purchase | Dashboard, Purchase Orders, Stock, Vendors, Items & Prices | no bank details, no payment figures |
 | Accounts | Dashboard, Purchase Orders, Accounts, Vendors | sees payment figures and vendor bank details |
@@ -243,7 +271,7 @@ Every login gets only the screens, dashboard tiles and figures it needs. The men
 ## Access model
 - Every screen and button follows the **Roles** tab. Approval is by *role at the current step*: a PO "Pending Admin" can be approved only by a user whose Role is `Admin`.
 - The server re-checks every save: role permission, approval route (recomputed from the Roles tab), prices (must equal that vendor's price), received quantity vs pending, advance deduction, invoice total, payments (accepted invoice, not above the balance), stock issue (not below zero), no edits to past payments/stock/log, and a version check so two people can't silently overwrite each other.
-- Passwords are SHA-256 hashes in the Users tab (a plain password typed there is hashed at that person's next login). 5 wrong tries lock a login for 15 minutes; sessions last 6 hours.
+- Passwords are SHA-256 hashes in the Users tab (a plain password typed there is hashed at that person's next login). 5 wrong tries lock a login for 15 minutes; a new password from the Admin unlocks it at once. Sessions last 6 hours after the last use.
 - **Honest limits:** an internal tool on Google Apps Script, not bank-grade. Anyone who can *edit the spreadsheet* can change anything (including passwords) – that is why only the Admin gets access. Each save takes ~1–3 s. Files must be images/PDF up to 8 MB (photos are shrunk automatically).
 
 ## Troubleshooting

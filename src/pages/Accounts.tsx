@@ -1,8 +1,8 @@
 import { Fragment, ReactNode, useState } from 'react';
 import { actions, useAuth, useStore } from '../store';
 import { lineName, paidTotal, poOf, receiptBalance, vendorAccount, vendorOf } from '../domain';
-import { Badge, Card, DateInput, Empty, Field, FileLink, Link, PayForm, Stat, run } from '../ui';
-import { addDays, fmtDate, inr, today } from '../utils';
+import { Badge, Card, DateInput, Empty, Field, FileLink, Link, PayForm, Stat, run, Table } from '../ui';
+import { addDays, fmtDate, inr, inr0, today } from '../utils';
 import { Receipt } from '../types';
 
 export default function Accounts() {
@@ -21,7 +21,7 @@ export default function Accounts() {
   const sum = (a: Receipt[]) => a.reduce((x, r) => x + receiptBalance(s, r), 0);
 
   const table = (rows: Receipt[]): ReactNode => rows.length === 0 ? <Empty>Nothing pending.</Empty> : (
-    <div className="tablewrap"><table>
+    <Table><table>
       <thead><tr><th>Vendor</th><th>Reference</th><th>Due</th><th className="r">Payable</th><th className="r">Balance</th><th></th></tr></thead>
       <tbody>{rows.map(r => {
         const v = vendorOf(s, r.vendorId);
@@ -45,19 +45,19 @@ export default function Accounts() {
           </Fragment>
         );
       })}</tbody>
-    </table></div>
+    </table></Table>
   );
 
   return (
     <>
-      <h2>Accounts</h2>
+      <div className="page-h"><h2>Accounts</h2></div>
       {!canPay && !canAccept && <div className="note">You are viewing as {role}. Payments and acceptances are done by Accounts.</div>}
       <div className="grid" style={{ marginBottom: 16 }}>
         <Stat label="Advance requests" value={advReq.length} tone={advReq.length ? 'amber' : ''} />
         <Stat label="Invoices to accept" value={toAccept.length} tone={toAccept.length ? 'amber' : ''} />
-        <Stat label="MSME payable" value={inr(sum(msme))} tone={msme.length ? 'red' : ''} sub="45-day rule applies" />
-        <Stat label="Other payable" value={inr(sum(others))} />
-        <Stat label="Old pending balances" value={inr(sum(old))} />
+        <Stat label="MSME payable" value={inr0(sum(msme))} tone={msme.length ? 'red' : ''} sub="45-day rule applies" />
+        <Stat label="Other payable" value={inr0(sum(others))} />
+        <Stat label="Old pending balances" value={inr0(sum(old))} />
       </div>
 
       <Card title="Vendor-wise: paid and pending">
@@ -67,21 +67,21 @@ export default function Accounts() {
           if (!rows.length) return <Empty>No vendor activity yet.</Empty>;
           const tot = rows.reduce((t0, { a }) => ({ billed: t0.billed + a.billed, paid: t0.paid + a.paid, toPay: t0.toPay + a.toPay, pend: t0.pend + a.pendingDelivery }), { billed: 0, paid: 0, toPay: 0, pend: 0 });
           return (
-            <div className="tablewrap"><table>
+            <Table><table>
               <thead><tr><th>Vendor</th><th className="r">Billed</th><th className="r">Paid</th><th className="r">Pending to pay</th><th className="r">Goods pending from vendor</th><th>Status</th></tr></thead>
               <tbody>{rows.map(({ v, a }) => (
                 <tr key={v.id}><td>{v.name}</td><td className="r">{inr(a.billed)}</td><td className="r">{inr(a.paid)}</td><td className={'r' + (a.toPay ? ' bad' : '')}>{inr(a.toPay)}</td><td className="r">{inr(a.pendingDelivery)}</td>
                   <td>{a.toPay === 0 ? <span className="ok">{a.billed ? 'Paid up' : a.paid ? 'Advance paid' : '—'}</span> : a.paid > 0 ? <span className="bad">Part paid</span> : <span className="bad">Unpaid</span>}</td></tr>
               ))}
               <tr className="tot"><td>Total</td><td className="r">{inr(tot.billed)}</td><td className="r">{inr(tot.paid)}</td><td className="r">{inr(tot.toPay)}</td><td className="r">{inr(tot.pend)}</td><td></td></tr></tbody>
-            </table></div>
+            </table></Table>
           );
         })()}
       </Card>
 
       <Card title="Advance payment requests">
         {advReq.length === 0 ? <Empty>No advance requests.</Empty> : (
-          <div className="tablewrap"><table>
+          <Table><table>
             <thead><tr><th>PO</th><th>Vendor</th><th className="r">Advance</th><th></th></tr></thead>
             <tbody>{advReq.map(p => (
               <Fragment key={p.id}>
@@ -90,13 +90,13 @@ export default function Accounts() {
                 {advPay === p.id && <tr><td colSpan={4}><AdvPay po={p.id} poNo={p.poNo} amount={p.advanceAmount} done={() => setAdvPay(undefined)} /></td></tr>}
               </Fragment>
             ))}</tbody>
-          </table></div>
+          </table></Table>
         )}
       </Card>
 
       <Card title="Invoices to accept (manual receipt + Tally entry)">
         {toAccept.length === 0 ? <Empty>No invoices waiting.</Empty> : (
-          <div className="tablewrap"><table>
+          <Table><table>
             <thead><tr><th>Invoice</th><th>PO</th><th>Vendor</th><th>Items</th><th className="r">Grand total</th><th className="r">Advance adj.</th><th className="r">Payable</th><th></th></tr></thead>
             <tbody>{toAccept.map(r => {
               const po = poOf(s, r.poId);
@@ -105,7 +105,7 @@ export default function Accounts() {
                 <td className="r">{inr(r.grandTotal)}</td><td className="r">{inr(r.advanceAdjusted)}</td><td className="r">{inr(r.payable)}</td>
                 <td className="r">{canAccept && <button className="btn sm primary" onClick={() => run(() => actions.acceptInvoice(r.id))}>Accept &amp; book</button>} <FileLink id={r.invoiceFile} label="Invoice copy" /></td></tr>;
             })}</tbody>
-          </table></div>
+          </table></Table>
         )}
       </Card>
 
@@ -118,7 +118,7 @@ export default function Accounts() {
 
       <Card title="Payments made">
         {s.payments.length === 0 ? <Empty>No payments yet.</Empty> : (
-          <div className="tablewrap"><table>
+          <Table><table>
             <thead><tr><th>Date</th><th>Type</th><th>Vendor</th><th>Reference</th><th className="r">Amount</th><th>Screenshot</th></tr></thead>
             <tbody>{[...s.payments].sort((a, b) => b.date.localeCompare(a.date)).map(p => {
               const po = poOf(s, p.poId ?? '');
@@ -126,7 +126,7 @@ export default function Accounts() {
               return <tr key={p.id}><td className="nw">{fmtDate(p.date)}</td><td>{p.kind}</td><td>{vendorOf(s, r?.vendorId ?? po?.vendorId ?? '')?.name}</td>
                 <td>{[po?.poNo, r?.invoiceNo].filter(Boolean).join(' · ')}</td><td className="r">{inr(p.amount)}</td><td><FileLink id={p.screenshot} /></td></tr>;
             })}</tbody>
-          </table></div>
+          </table></Table>
         )}
         <p className="mut">Total paid across the POs shown: {inr(s.pos.reduce((a, p) => a + paidTotal(s, p.id), 0))}</p>
       </Card>

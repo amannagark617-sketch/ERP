@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { actions, useAuth, useStore } from '../store';
 import { itemName, knownBrands, vendorAccount } from '../domain';
 import { normBrand, sameBrand } from '../shared/keys';
-import { Badge, Card, Empty, Field, Stat, run } from '../ui';
-import { inr } from '../utils';
+import { Badge, Card, Empty, Field, ItemPicker, PageHead, SearchBox, Stat, Table, run, sure, toast } from '../ui';
+import { Plus } from 'lucide-react';
+import { inr, inr0 } from '../utils';
 import { Vendor } from '../types';
 
 type Draft = Omit<Vendor, 'id'> & { id?: string };
@@ -19,25 +20,22 @@ export default function Vendors() {
   const showBank = can('payment.make') || can('master.manage'); // bank details are for Accounts and Admin only
   const [editing, setEditing] = useState<Draft | null>(null);
   const [q, setQ] = useState('');
+  const [open, setOpen] = useState('');
   const [showInactive, setShowInactive] = useState(false);
   const list = s.vendors.filter(v => (showInactive || v.active) && (!q || `${v.name} ${v.udyamNo} ${v.gstin} ${v.city}`.toLowerCase().includes(q.toLowerCase())));
 
   return (
     <>
-      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 14 }}>
-        <h2 style={{ margin: 0 }}>Vendors</h2>
-        {ho && <button className="btn primary" onClick={() => setEditing({ ...blank })}>+ New vendor</button>}
-      </div>
-      {!ho && <div className="note">Vendor details and prices are managed by the Admin. You can view them here.</div>}
+      <PageHead title="Vendors">{ho && <button className="btn primary" onClick={() => setEditing({ ...blank })}><Plus size={18} />New vendor</button>}</PageHead>
 
       {editing && <VendorEditor v={editing} onClose={() => setEditing(null)} />}
 
-      <div className="row" style={{ marginBottom: 12 }}>
-        <input placeholder="Search vendor, Udyam, GSTIN, city…" value={q} onChange={e => setQ(e.target.value)} style={{ minWidth: 280 }} />
-        <label className="row"><input type="checkbox" checked={showInactive} onChange={e => setShowInactive(e.target.checked)} /> show inactive</label>
+      <div className="toolbar">
+        <SearchBox value={q} onChange={setQ} placeholder="Search name, GSTIN or city" />
+        <label className="check"><input type="checkbox" checked={showInactive} onChange={e => setShowInactive(e.target.checked)} /> show inactive</label>
       </div>
       {list.map(v => (
-        <Card key={v.id} title={<>{v.name} {v.msme && <Badge>MSME</Badge>} {!v.active && <Badge>Rejected</Badge>}</>} actions={ho && <button className="btn sm" onClick={() => setEditing(structuredClone(v))}>Edit</button>}>
+        <Card key={v.id} title={<>{v.name} {v.msme && <Badge>MSME</Badge>} {!v.active && <Badge>Off</Badge>}</>} actions={<span className="row"><button className="btn sm" aria-expanded={open === v.id} onClick={() => setOpen(open === v.id ? '' : v.id)}>{open === v.id ? 'Hide prices' : `Prices (${v.items.length})`}</button>{ho && <button className="btn sm" onClick={() => { setEditing(structuredClone(v)); window.scrollTo(0, 0); }}>Edit</button>}</span>}>
           <div className="form2">
             <p className="mut" style={{ margin: '0 0 8px' }}>{v.contact} · {v.email} · WhatsApp {v.whatsapp}<br />{[v.address, v.city, v.state].filter(Boolean).join(', ')}</p>
             <p className="mut" style={{ margin: '0 0 8px' }}>
@@ -47,9 +45,9 @@ export default function Vendors() {
             </p>
           </div>
           {sees('Accounts') && <VendorMoney id={v.id} />}
-          {v.items.length === 0 ? <Empty>No items on this vendor's price list.</Empty> : (
-            <table style={{ maxWidth: 560 }}><thead><tr><th>Item</th><th>Brand</th><th className="r">Agreed price</th></tr></thead>
-              <tbody>{v.items.map(i => <tr key={i.itemId + '|' + i.brand}><td>{itemName(s, i.itemId)}</td><td>{i.brand || <span className="mut">—</span>}</td><td className="r">{inr(i.price)}</td></tr>)}</tbody></table>
+          {open !== v.id ? null : v.items.length === 0 ? <Empty>No items on this vendor's price list.</Empty> : (
+            <Table><table style={{ maxWidth: 560 }}><thead><tr><th>Item</th><th>Brand</th><th className="r">Agreed price</th></tr></thead>
+              <tbody>{v.items.map(i => <tr key={i.itemId + '|' + i.brand}><td>{itemName(s, i.itemId)}</td><td>{i.brand || <span className="mut">—</span>}</td><td className="r">{inr(i.price)}</td></tr>)}</tbody></table></Table>
           )}
         </Card>
       ))}
@@ -65,10 +63,10 @@ function VendorMoney({ id }: { id: string }) {
   if (!a.billed && !a.paid && !a.pendingDelivery) return null;
   return (
     <div className="grid" style={{ marginBottom: 10 }}>
-      <Stat label="Billed (invoices)" value={inr(a.billed)} />
-      <Stat label="Paid" value={inr(a.paid)} tone="green" />
-      <Stat label="Pending to pay" value={inr(a.toPay)} tone={a.toPay ? 'amber' : 'green'} sub={a.advanceHeld ? `advance ${inr(a.advanceHeld)} not yet adjusted` : undefined} />
-      <Stat label="Goods pending from vendor" value={inr(a.pendingDelivery)} tone={a.pendingDelivery ? 'amber' : ''} sub="open POs, before tax" />
+      <Stat label="Billed (invoices)" value={inr0(a.billed)} />
+      <Stat label="Paid" value={inr0(a.paid)} tone="green" />
+      <Stat label="Pending to pay" value={inr0(a.toPay)} tone={a.toPay ? 'amber' : 'green'} sub={a.advanceHeld ? `advance ${inr(a.advanceHeld)} not yet adjusted` : undefined} />
+      <Stat label="Goods pending from vendor" value={inr0(a.pendingDelivery)} tone={a.pendingDelivery ? 'amber' : ''} sub="open POs, before tax" />
     </div>
   );
 }
@@ -86,8 +84,8 @@ function VendorEditor({ v, onClose }: { v: Draft; onClose: () => void }) {
   const setPrice = (itemId: string, brand: string, price: number) => setD({ ...d, items: d.items.map(i => (i.itemId === itemId && sameBrand(i.brand, brand) ? { ...i, price } : i)) });
   const dup = !!addItem && d.items.some(x => x.itemId === addItem && sameBrand(x.brand, addBrand));
   const save = async () => {
-    if (!d.name.trim()) return alert('Enter the vendor name');
-    if (d.msme && !d.udyamNo.trim() && !confirm('MSME vendor without a Udyam registration number. Save anyway?')) return;
+    if (!d.name.trim()) return toast('Enter the vendor name', true);
+    if (d.msme && !d.udyamNo.trim() && !(await sure('Save without a Udyam number?', 'This vendor is marked as MSME but has no Udyam registration number.', 'Save anyway'))) return;
     setSaving(true);
     if (await run(() => actions.saveVendor(d))) onClose();
     setSaving(false);
@@ -108,7 +106,7 @@ function VendorEditor({ v, onClose }: { v: Draft; onClose: () => void }) {
         <Field label="Active" hint="Set to No to stop using this vendor. Old POs are kept."><select value={d.active ? 'Yes' : 'No'} onChange={e => setD({ ...d, active: e.target.value === 'Yes' })}><option>Yes</option><option>No</option></select></Field>
       </div>
       <h3 style={{ margin: '8px 0' }}>This vendor's price list</h3>
-      <table style={{ maxWidth: 640, marginBottom: 8 }}>
+      <Table><table style={{ maxWidth: 760, marginBottom: 8 }}>
         <thead><tr><th>Item</th><th>Brand</th><th className="r">Agreed price</th><th></th></tr></thead>
         <tbody>
           {d.items.map(i => (
@@ -117,7 +115,7 @@ function VendorEditor({ v, onClose }: { v: Draft; onClose: () => void }) {
               <td className="r"><button className="btn sm danger" onClick={() => setD({ ...d, items: d.items.filter(x => !(x.itemId === i.itemId && sameBrand(x.brand, i.brand))) })}>Remove</button></td></tr>
           ))}
           <tr>
-            <td><select value={addItem} onChange={e => setAddItem(e.target.value)}><option value="">Add an item…</option>{s.items.filter(i => i.active).map(i => <option key={i.id} value={i.id}>{i.name}</option>)}</select></td>
+            <td><ItemPicker key={d.items.length} clear={false} onPick={setAddItem} placeholder="Add an item…" /></td>
             <td><input list="vendor-brands" placeholder="Brand (optional)" style={{ width: 140 }} value={addBrand} onChange={e => setAddBrand(e.target.value)} />
               <datalist id="vendor-brands">{knownBrands(s, addItem || undefined).map(b => <option key={b} value={b} />)}</datalist></td>
             <td className="r"><input type="number" min={0} style={{ width: 120 }} value={addPrice || ''} placeholder="Price" onChange={e => setAddPrice(+e.target.value)} /></td>
@@ -125,7 +123,7 @@ function VendorEditor({ v, onClose }: { v: Draft; onClose: () => void }) {
               onClick={() => { setD({ ...d, items: [...d.items, { itemId: addItem, brand: normBrand(addBrand), price: addPrice }] }); setAddItem(''); setAddBrand(''); setAddPrice(0); }}>Add</button></td>
           </tr>
         </tbody>
-      </table>
+      </table></Table>
       <p className="mut" style={{ marginTop: 0 }}>A vendor can sell the same item in several brands: add one row per brand, each with its own price.</p>
       <div className="row">
         <button className="btn primary" disabled={saving} onClick={save}>{saving ? 'Saving…' : 'Save vendor'}</button>

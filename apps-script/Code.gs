@@ -39,12 +39,15 @@ var host = {
     if (!sh) { sh = ss.insertSheet(name); sh.setFrozenRows(1); }
     var width = Math.max(sh.getLastColumn(), 1);
     var existing = sh.getRange(1, 1, 1, width).getValues()[0].map(String);
-    headers.forEach(function (h) {
-      if (existing.indexOf(h) < 0) {
-        var col = existing.filter(function (x) { return x !== ''; }).length + 1;
-        sh.getRange(1, col).setValue(h).setFontWeight('bold').setBackground('#f3e5d8');
-        existing[col - 1] = h;
-      }
+    headers.forEach(function (h, n) {
+      if (existing.indexOf(h) >= 0) return;
+      // a new column goes next to its neighbour, not to the far end of a sheet that is already in use
+      var used = existing.filter(function (x) { return x !== ''; }).length;
+      var prev = n > 0 ? existing.indexOf(headers[n - 1]) + 1 : 0;
+      var col = used + 1;
+      if (prev > 0 && prev < used) { sh.insertColumnAfter(prev); col = prev + 1; existing.splice(prev, 0, h); }
+      else existing[used] = h;
+      sh.getRange(1, col).setValue(h);
     });
     if (color) sh.setTabColor(color);
     // Text columns stay text (so 0012 or 2026-10-12 are never auto-converted)
@@ -52,6 +55,34 @@ var host = {
       var c = existing.indexOf(h) + 1;
       if (c > 0) sh.getRange(2, c, Math.max(sh.getMaxRows() - 1, 1), 1).setNumberFormat('@');
     });
+  },
+  // Makes a tab easy to edit by hand: drop-downs, a note on each heading, technical columns hidden. Looks only: no value is touched.
+  dress: function (name, cols) {
+    host._forget();
+    var sh = host._sh(name), hdr = host._hdr(name), rows = Math.max(sh.getMaxRows() - 1, 1);
+    var head = sh.getRange(1, 1, 1, hdr.length);
+    head.setFontWeight('bold').setWrap(true).setVerticalAlignment('middle').setBackground('#dff1ee');
+    var firstShown = 0;
+    cols.forEach(function (c) {
+      var i = hdr.indexOf(c.header) + 1;
+      if (i < 1) return;
+      var body = sh.getRange(2, i, rows, 1);
+      if (c.num) body.setNumberFormat(c.money ? '#,##0.00' : 'General');
+      sh.getRange(1, i).setNote(c.note || '');
+      if (c.hide) { sh.hideColumns(i); return; }
+      if (!firstShown || i < firstShown) firstShown = i;
+      sh.setColumnWidth(i, c.width);
+      var rule = null;
+      if (c.list) rule = SpreadsheetApp.newDataValidation().requireValueInList(c.list, true).setAllowInvalid(true).build();
+      else if (c.from) {
+        var src = host._sh(c.from[0]), at = host._hdr(c.from[0]).indexOf(c.from[1]) + 1;
+        if (at > 0) rule = SpreadsheetApp.newDataValidation().requireValueInRange(src.getRange(2, at, Math.max(src.getMaxRows() - 1, 1), 1), true).setAllowInvalid(true).build();
+      }
+      if (rule) body.setDataValidation(rule); else body.clearDataValidations();
+    });
+    sh.setFrozenRows(1);
+    if (firstShown > 0 && firstShown <= 2) sh.setFrozenColumns(firstShown);
+    if (!sh.getFilter()) sh.getRange(1, 1, rows + 1, hdr.length).createFilter();
   },
 
   // Every call into SpreadsheetApp is a slow round trip, so within ONE request we remember sheet objects, header rows and row counts.
@@ -105,6 +136,38 @@ var host = {
     var idx = ++lr[name];
     host._write(name, idx, row, true);
     return idx;
+  },
+  // Several new rows with ONE write
+  appendMany: function (name, rows) {
+    var sh = host._sh(name), headers = host._hdr(name);
+    var lr = (host._lastRow = host._lastRow || {});
+    if (lr[name] === undefined) lr[name] = Math.max(sh.getLastRow(), 1);
+    var first = lr[name] + 1;
+    var need = first + rows.length - 1 - sh.getMaxRows();
+    if (need > 0) sh.insertRowsAfter(sh.getMaxRows(), need);
+    sh.getRange(first, 1, rows.length, headers.length).setValues(rows.map(function (row) {
+      return headers.map(function (h) { return h && Object.prototype.hasOwnProperty.call(row, h) ? row[h] : ''; });
+    }));
+    lr[name] += rows.length;
+    return first;
+  },
+  // Several changed rows: one read, then only writes (Google groups consecutive writes by itself)
+  updateMany: function (name, rows) {
+    var sh = host._sh(name), headers = host._hdr(name);
+    var top = rows.reduce(function (m, r) { return Math.min(m, r.idx); }, Infinity), end = rows.reduce(function (m, r) { return Math.max(m, r.idx); }, 0);
+    var block = sh.getRange(top, 1, end - top + 1, headers.length).getValues();
+    rows.forEach(function (r) {
+      var cur = block[r.idx - top];
+      headers.forEach(function (h, j) { if (h && Object.prototype.hasOwnProperty.call(r.row, h)) cur[j] = r.row[h]; });
+    });
+    // rows that lie next to each other are written together
+    var list = rows.map(function (r) { return r.idx; }).sort(function (a, b) { return a - b; });
+    for (var i = 0; i < list.length;) {
+      var j = i;
+      while (j + 1 < list.length && list[j + 1] === list[j] + 1) j++;
+      sh.getRange(list[i], 1, j - i + 1, headers.length).setValues(block.slice(list[i] - top, list[j] - top + 1));
+      i = j + 1;
+    }
   },
   update: function (name, idx, row) { host._write(name, idx, row, false); },
   remove: function (name, idx) { host._sh(name).deleteRow(idx); host._forget(); },
@@ -176,6 +239,24 @@ function setup() {
   try { SpreadsheetApp.getUi().alert(out); } catch (e) { /* not run from a Sheet window */ }
   return out;
 }
+
+// ---------------------------------------------------------------- menu inside the Google Sheet
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Little Nap')
+    .addItem('Check for mistakes', 'checkSheet')
+    .addItem('Tidy up tabs and drop-downs', 'tidySheet')
+    .addToUi();
+}
+/** Completes rows typed by hand and lists anything the app cannot understand. */
+function checkSheet() {
+  host._forget();
+  var list = host.withLock(function () { return Core.checkSheet(host); });
+  var msg = list.length ? list.slice(0, 25).join('\n\n') + (list.length > 25 ? '\n\n... and ' + (list.length - 25) + ' more' : '') : 'Everything is fine. The app already uses your changes.';
+  try { SpreadsheetApp.getUi().alert(list.length ? 'Please check' : 'All good', msg, SpreadsheetApp.getUi().ButtonSet.OK); } catch (e) { Logger.log(msg); }
+  return msg;
+}
+/** Puts the drop-downs, notes and hidden technical columns back. Your data is not changed. */
+function tidySheet() { host._forget(); Core.tidy(host); }
 
 // ---------------------------------------------------------------- automatic backups
 var BACKUP_KEEP = 12;     // how many monthly copies to keep
@@ -262,12 +343,42 @@ var Core = (() => {
     ApiError: () => ApiError,
     DATA_TABLES: () => DATA_TABLES,
     approversOf: () => approversOf,
+    checkSheet: () => checkSheet,
     clearAllData: () => clearAllData,
     handle: () => handle,
     loadSample: () => loadSample,
     routeFor: () => routeFor,
-    setup: () => setup
+    setup: () => setup,
+    tidy: () => tidy
   });
+
+  // src/shared/pack.ts
+  var ALIAS = { metre: "mtr", meter: "mtr", m: "mtr", mt: "mtr", piece: "pc", no: "pc", kilo: "kg", litre: "ltr", liter: "ltr", l: "ltr", packet: "pkt", pack: "pkt", sqft: "sq ft" };
+  var one = (u) => {
+    var _a;
+    const x = u.trim().toLowerCase().replace(/\.$/, "").replace(/(.{2,})s$/, "$1");
+    return (_a = ALIAS[x]) != null ? _a : x;
+  };
+  var DIMS = { '"': "inch", in: "inch", inch: "inch", inche: "inch", "'": "ft", ft: "ft", feet: "ft", foot: "ft", mm: "mm", cm: "cm", mtr: "mtr" };
+  var sameUnit = (a, b) => one(a) === one(b);
+  var q6 = (n) => Math.round((n + Number.EPSILON) * 1e6) / 1e6;
+  function parsePack(text, unit) {
+    var _a, _b, _c;
+    const t = (text != null ? text : "").trim().toLowerCase().replace(/[”“″]/g, '"').replace(/[’‘′]/g, "'").replace(/(\d),(?=\d{3}\b)/g, "$1");
+    const m = /^(?:1\s*)?([a-z][a-z .]*?)?\s*=\s*(.+)$/.exec(t);
+    if (!m) return null;
+    const left = ((_a = m[1]) != null ? _a : "").trim();
+    const area = /^([\d.]+)\s*([a-z"']*)\s*[x*×]\s*([\d.]+)\s*([a-z"']*)$/.exec(m[2]);
+    if (area) {
+      const dim = DIMS[one(area[4] || area[2] || '"')], l = +area[1], w = +area[3];
+      return dim && l > 0 && w > 0 ? { kind: "area", name: left || unit, l, w, dim } : null;
+    }
+    const n = /^([\d.]+)\s*([a-z][a-z .]*)?$/.exec(m[2]);
+    if (!n || !(+n[1] > 0) || !left || ((_b = n[2]) != null ? _b : "").trim() === "x") return null;
+    const right = ((_c = n[2]) != null ? _c : "").trim(), size = +n[1];
+    if (sameUnit(left, unit)) return right && !sameUnit(right, unit) ? { kind: "small", name: right, size } : null;
+    return !right || sameUnit(right, unit) ? { kind: "big", name: left, size } : null;
+  }
 
   // src/shared/keys.ts
   var normBrand = (b) => String(b != null ? b : "").replace(/[:|]/g, " ").replace(/\s+/g, " ").trim();
@@ -350,7 +461,7 @@ var Core = (() => {
         c("department", "Department"),
         c("level", "Level", "num"),
         c("reportsTo", "Reports To (Login ID)"),
-        c("active", "Active (Yes/No)", "bool")
+        c("active", "Active (Yes/No)", "bool", true)
       ]
     },
     roles: {
@@ -417,8 +528,14 @@ var Core = (() => {
       cols: [
         c("id", "Item ID"),
         c("name", "Item Name"),
-        c("unit", "Unit"),
+        c("code", "Item Code"),
+        c("group", "Group"),
         c("category", "Category"),
+        c("unit", "Unit"),
+        c("pack", "Pack Size"),
+        c("dailyUse", "Daily Use", "num"),
+        c("leadDays", "Lead Time (days)", "num"),
+        c("safety", "Safety Factor", "num"),
         c("minStock", "Min Stock (low-stock alert)", "num"),
         c("tax", "Tax % (blank = standard rate)"),
         c("barcode", "Barcodes (optional, comma separated)"),
@@ -567,14 +684,75 @@ var Core = (() => {
   var DATA_TABLES = Object.keys(TABLES).filter((k) => TABLES[k].kind === "data");
   var def = (k) => TABLES[k];
   var allCols = (d) => d.kind === "data" ? [...d.cols, ...SYSTEM_COLS] : d.cols;
+  var HIDDEN = {
+    users: ["level", "reportsTo"],
+    vendors: ["id"],
+    items: ["id"],
+    prices: ["id", "vendorId", "itemId"],
+    pos: ["route", "step", "sentTo", "poFile", "vendorId", "id"],
+    poLines: ["queryStatus", "queryBy", "poId", "itemId", "id"],
+    receipts: ["invoiceFile", "poId", "vendorId", "id"],
+    payments: ["screenshot", "poId", "receiptId", "id"],
+    stock: ["itemId", "receiptId", "id"],
+    log: ["ref", "id"]
+  };
+  var NOTES = {
+    users: { loginId: "Any short name, e.g. store1. Type a new row to add a person.", password: "Type the password here. After the first sign-in it turns into a long code: that is normal and keeps it secret. To change it, type a new one over it.", role: "Pick from the list. It decides what the person sees and may do.", active: "No = cannot sign in." },
+    roles: { screens: "Menu entries for this role, with commas between them.", approvesAbove: "Approves POs above this amount. Blank = does not approve.", cAdjust: "Yes = may count stock and correct it." },
+    settings: { value: "Change only this column." },
+    vendors: { name: "To add a vendor, just type in the next empty row.", active: "No = hidden in the app. Use this instead of deleting the row." },
+    items: {
+      name: "To add an item, just type in the next empty row. You may also rename an item here.",
+      code: "Your own code. Optional.",
+      group: "e.g. Domestic, OKIN, La-Z-Boy",
+      dailyUse: "How much is used per day. Leave blank and the app works it out from what is issued.",
+      unit: "The unit you pay for. Stock and price are always in this unit.",
+      pack: "Optional, for things bought in one unit and used in another. Examples: 1 roll = 25 mtr   or   1 drum = 25 kg   or   1 sheet = 48 x 72 inch",
+      leadDays: "Days from ordering to delivery.",
+      safety: "Blank = 1. Maximum stock = daily use x lead time x safety factor.",
+      minStock: "The app warns when stock falls to this quantity.",
+      tax: "Blank = standard rate.",
+      barcode: "Codes printed on the product, with commas between them.",
+      active: "No = hidden in the app. Use this instead of deleting the row."
+    },
+    prices: { vendorName: "Pick from the list.", itemName: "Pick from the list.", brand: "Leave blank if there is no brand.", price: "One row for each vendor, item and brand. POs already made keep their old price." },
+    stock: { itemName: "You can type a correction in the next empty row: Date, Item, Quantity and a Note.", type: "Blank or ADJUST = correction. OUT = issued. IN is written by goods receipts.", qty: "For a correction: plus adds, minus removes.", price: "Only for opening stock or corrections that add. Purchases take the PO price." }
+  };
+  var LISTS = {
+    users: { role: ["Roles", "Role", "from"] },
+    vendors: { msmeType: ["Micro", "Small", "Medium"] },
+    items: { group: ["Items", "Group", "from"], category: ["Items", "Category", "from"], unit: ["pcs", "mtr", "kg", "set", "pkt", "roll", "box", "sheet", "ltr", "bundle", "drum", "pair"] },
+    prices: { vendorName: ["Vendors", "Vendor Name", "from"], itemName: ["Items", "Item Name", "from"] },
+    stock: { itemName: ["Items", "Item Name", "from"], type: ["ADJUST", "OUT", "IN"] }
+  };
+  var WIDE = /name|terms|address|description|meaning|screens|note|detail|^value$/i;
+  function dressOf(k) {
+    return allCols(def(k)).map((col) => {
+      var _a, _b;
+      const l = (_a = LISTS[k]) == null ? void 0 : _a[col.key];
+      return {
+        header: col.header,
+        note: (_b = NOTES[k]) == null ? void 0 : _b[col.key],
+        hide: col.key.charAt(0) === "_" || (HIDDEN[k] || []).indexOf(col.key) >= 0,
+        list: col.type === "bool" ? ["Yes", "No"] : l && l[2] !== "from" ? l : void 0,
+        from: l && l[2] === "from" ? [l[0], l[1]] : void 0,
+        num: col.type === "num",
+        money: col.type === "num" && /price|amount|total|payable|^tax$|adjusted|above/i.test(col.key),
+        width: WIDE.test(col.key) || k === "poLines" && col.key === "itemName" ? 240 : 120
+      };
+    });
+  }
   var truthy = (v) => v === true || /^(yes|y|true|1)$/i.test(String(v != null ? v : "").trim());
   function fromSheet(d, raw) {
     const e = {};
     for (const col of allCols(d)) {
       const v = raw[col.header];
       const blank = v === "" || v == null;
-      if (col.type === "num") e[col.key] = blank ? 0 : Number(v) || 0;
-      else if (col.type === "date") e[col.key] = blank ? "" : parseDate(v);
+      if (col.type === "num") {
+        const n = blank ? 0 : typeof v === "number" ? v : Number(String(v).replace(/₹|rs\.?|[,\s]/gi, ""));
+        if (Number.isNaN(n)) (e.__bad = e.__bad || []).push(col.header);
+        e[col.key] = n || 0;
+      } else if (col.type === "date") e[col.key] = blank ? "" : parseDate(v);
       else if (col.type === "datetime") e[col.key] = blank ? "" : parseDateTime(v);
       else if (col.type === "bool") e[col.key] = blank && col.dflt ? true : truthy(v);
       else e[col.key] = blank ? "" : String(v).trim();
@@ -799,6 +977,9 @@ var Core = (() => {
     });
     return out;
   }
+
+  // src/shared/version.ts
+  var SERVER_VERSION = 5;
 
   // src/shared/sample.ts
   var SAMPLE_PASSWORD = "Demo@1234";
@@ -1276,17 +1457,41 @@ var Core = (() => {
         rows[i] = { ...e, __row: rows[i].__row };
       } else rows.push({ ...e, __row: this.host.append(d.sheet, toSheet(d, e)) });
     }
+    /** Many rows of one table: new ones are written with one call, changed ones after a single read (a stock count or import would otherwise take minutes). */
+    putAll(k, list) {
+      const d = def(k);
+      const rows = this.rows(k);
+      const at = new Map(rows.map((r, i) => [r[d.id], i]));
+      const fresh = [], changed = [];
+      for (const e of list) {
+        const i = at.get(e[d.id]);
+        if (i === void 0) fresh.push(e);
+        else {
+          changed.push({ idx: rows[i].__row, row: toSheet(d, e) });
+          rows[i] = { ...e, __row: rows[i].__row };
+        }
+      }
+      if (changed.length) this.host.updateMany(d.sheet, changed);
+      if (fresh.length) {
+        const first = this.host.appendMany(d.sheet, fresh.map((e) => toSheet(d, e)));
+        fresh.forEach((e, n) => rows.push({ ...e, __row: first + n }));
+      }
+    }
     /** Add a brand-new row WITHOUT reading the table first (the Log is append-only and by far the biggest tab). */
     append(k, e) {
       this.host.append(def(k).sheet, toSheet(def(k), e));
     }
-    /** Rewrite a row that is already loaded (used to repair rows typed by hand). */
+    /** Rewrite one row that is already loaded. */
     touch(k, row) {
       this.host.update(def(k).sheet, row.__row, toSheet(def(k), row));
     }
+    /** Rewrite rows that are already loaded (used to complete rows typed by hand; 500 pasted rows must not take 500 trips). */
+    touchAll(k, rows) {
+      this.host.updateMany(def(k).sheet, rows.map((r) => ({ idx: r.__row, row: toSheet(def(k), r) })));
+    }
   };
   var clean = (e) => {
-    const { __row, ...rest } = e;
+    const { __row, __bad, ...rest } = e;
     return rest;
   };
   var lc = (s) => String(s != null ? s : "").trim().toLowerCase();
@@ -1311,7 +1516,9 @@ var Core = (() => {
   }
   function buildUser(db, u) {
     const roleRow = db.rows("roles").find((r) => lc(r.role) === lc(u.role));
-    const level = u.level || (roleRow == null ? void 0 : roleRow.level) || 0;
+    const isAdmin = lc(u.role) === "admin";
+    if (!roleRow && !isAdmin) throw new ApiError(u.role ? `The role "${u.role}" does not exist in the Roles tab. Ask the Admin to pick a valid role for this login.` : "No role is set for this login. Ask the Admin to choose one in the Users tab.", "AUTH");
+    const level = isAdmin ? Math.max(ADMIN_LEVEL, (roleRow == null ? void 0 : roleRow.level) || 0) : roleRow.level || 0;
     return {
       loginId: u.loginId,
       name: u.name || u.loginId,
@@ -1330,28 +1537,34 @@ var Core = (() => {
     const failKey = "fail:" + id;
     if (Number(host.cacheGet(failKey) || 0) >= MAX_FAILS) throw new ApiError("Too many wrong attempts. Try again in 15 minutes.", "AUTH");
     const u = db.rows("users").find((r) => lc(r.loginId) === id);
-    if (u && u.active && !u.password) throw new ApiError("No password has been set for this login yet. Ask the Admin to type one in the Users tab.", "AUTH");
+    if (u && u.active && !String(u.password).trim()) throw new ApiError("No password has been set for this login yet. Ask the Admin to type one in the Users tab.", "AUTH");
     let ok = false;
-    if (u && u.active && u.password) {
-      if (u.password.startsWith("sha256:")) ok = u.password === hashPw(u.loginId, pw);
-      else if (u.password === pw) {
+    if (u && u.password) {
+      const tries = pw.trim() && pw.trim() !== pw ? [pw, pw.trim()] : [pw];
+      if (u.password.startsWith("sha256:")) ok = tries.some((p) => u.password === hashPw(u.loginId, p));
+      else if (tries.indexOf(u.password) >= 0) {
         ok = true;
-        db.put("users", { ...u, password: hashPw(u.loginId, pw) });
+        db.put("users", { ...u, password: hashPw(u.loginId, u.password) });
       }
     }
     if (!ok) {
-      host.cachePut(failKey, String(Number(host.cacheGet(failKey) || 0) + 1), LOCK_SECONDS);
-      throw new ApiError("Wrong Login ID or password, or the account is inactive", "AUTH");
+      const fails = Number(host.cacheGet(failKey) || 0) + 1;
+      host.cachePut(failKey, String(fails), LOCK_SECONDS);
+      const left = MAX_FAILS - fails;
+      throw new ApiError("Wrong Login ID or password." + (left <= 0 ? " This login is now locked for 15 minutes; the Admin can unlock it by setting a new password." : left <= 2 ? ` ${left} more ${left === 1 ? "try" : "tries"} before it is locked for 15 minutes.` : ""), "AUTH");
     }
     host.cacheRemove(failKey);
+    if (!u.active) throw new ApiError("This login is switched off. Ask the Admin to set Active to Yes.", "AUTH");
+    const user = buildUser(db, u);
     const token = host.uuid().replace(/-/g, "") + host.uuid().replace(/-/g, "");
     host.cachePut("sess:" + token, u.loginId, SESSION_TTL);
-    return { token, user: buildUser(db, u) };
+    return { token, user, ...req.boot ? { boot: bootstrap(host, db, user, false) } : {} };
   }
   function authenticate(host, db, token) {
     const loginId = token ? host.cacheGet("sess:" + token) : null;
     const u = loginId && db.rows("users").find((r) => r.loginId === loginId);
     if (!u || !u.active) throw new ApiError("Session expired. Please log in again.", "AUTH");
+    host.cachePut("sess:" + token, u.loginId, SESSION_TTL);
     return buildUser(db, u);
   }
   var need = (user, perm) => {
@@ -1363,7 +1576,7 @@ var Core = (() => {
     db.rows("stock").forEach((r) => {
       if (r.itemId) {
         const k = stockKey(r.itemId, r.brand);
-        b[k] = r22((b[k] || 0) + signed(r));
+        b[k] = q6((b[k] || 0) + signed(r));
       }
     });
     return b;
@@ -1378,61 +1591,140 @@ var Core = (() => {
     return d.toISOString().slice(0, 10);
   }
   function repairHandTypedRows(host, db) {
-    const now = host.now();
-    const stamp = (r) => {
+    const now = host.now(), issues = [];
+    const changed = {};
+    const mark = (k, r) => {
       r._v = (r._v || 0) + 1;
       r._at = now;
       r._by = "sheet";
+      const l = changed[k] || (changed[k] = []);
+      if (l.indexOf(r) < 0) l.push(r);
     };
+    const at = (k, r) => `${def(k).sheet} row ${r.__row}`;
     for (const k of ["vendors", "items"]) {
-      const d = def(k);
-      const rows = db.rows(k);
+      const d = def(k), rows = db.rows(k), nameCol = k === "items" ? "itemName" : "vendorName";
+      const byId = /* @__PURE__ */ new Map(), names = /* @__PURE__ */ new Map();
       let n = rows.reduce((m, r) => Math.max(m, Number(String(r[d.id]).replace(/\D/g, "")) || 0), 0);
-      rows.filter((r) => !r[d.id] && r.name).forEach((r) => {
-        r[d.id] = d.autoId + ++n;
-        stamp(r);
-        db.touch(k, r);
-      });
+      for (const r of rows) {
+        const twin = r[d.id] && byId.get(r[d.id]);
+        if (twin) {
+          const known = [...db.rows("prices"), ...k === "items" ? db.rows("stock") : db.rows("receipts")].filter((x) => x[k === "items" ? "itemId" : "vendorId"] === r[d.id]).map((x) => lc(x[nameCol]));
+          const copy = known.indexOf(lc(r.name)) >= 0 && known.indexOf(lc(twin.name)) < 0 ? twin : r;
+          if (copy === twin) byId.set(r[d.id], r);
+          copy[d.id] = "";
+        } else if (r[d.id]) byId.set(r[d.id], r);
+      }
+      for (const r of rows) {
+        if (!r.name) {
+          issues.push(`${at(k, r)}: the name is empty.`);
+          continue;
+        }
+        if (!r[d.id]) {
+          r[d.id] = d.autoId + ++n;
+          mark(k, r);
+        }
+        const same2 = names.get(lc(r.name));
+        if (same2) issues.push(`${at(k, r)}: \u201C${r.name}\u201D is also in row ${same2.__row}. Keep one, or give them different names.`);
+        else names.set(lc(r.name), r);
+      }
     }
     const vendors = db.rows("vendors"), items = db.rows("items");
+    const index = (rows) => {
+      const id = /* @__PURE__ */ new Map(), name = /* @__PURE__ */ new Map();
+      rows.forEach((r) => {
+        if (r.id) id.set(r.id, r);
+        if (r.name && !name.has(lc(r.name))) name.set(lc(r.name), r);
+      });
+      return { id, name };
+    };
+    const V = index(vendors), I = index(items);
+    const resolve = (x, id, name) => {
+      const cur = x.id.get(id);
+      return cur && lc(cur.name) === lc(name) ? cur : x.name.get(lc(name)) || cur;
+    };
+    const keys = /* @__PURE__ */ new Map();
     for (const p of db.rows("prices")) {
-      let changed = false;
-      if (!p.vendorId && p.vendorName) {
-        const v2 = vendors.find((x) => lc(x.name) === lc(p.vendorName));
-        if (v2) {
-          p.vendorId = v2.id;
-          changed = true;
-        }
+      if (!p.vendorName && !p.itemName && !p.vendorId && !p.itemId) continue;
+      const v = resolve(V, p.vendorId, p.vendorName), i = resolve(I, p.itemId, p.itemName);
+      if (!v) {
+        issues.push(`${at("prices", p)}: vendor \u201C${p.vendorName}\u201D is not in the Vendors tab.`);
+        p.id = "";
+        continue;
       }
-      if (!p.itemId && p.itemName) {
-        const i2 = items.find((x) => lc(x.name) === lc(p.itemName));
-        if (i2) {
-          p.itemId = i2.id;
-          changed = true;
-        }
+      if (!i) {
+        issues.push(`${at("prices", p)}: item \u201C${p.itemName}\u201D is not in the Items tab.`);
+        p.id = "";
+        continue;
       }
-      const v = vendors.find((x) => x.id === p.vendorId), i = items.find((x) => x.id === p.itemId);
-      if (v && p.vendorName !== v.name) {
+      const id = lineKey(v.id, i.id, p.brand);
+      const first = keys.get(id);
+      if (first) {
+        issues.push(`${at("prices", p)}: same vendor, item and brand as row ${first.__row}. Row ${first.__row} is used; delete one.`);
+        p.id = "";
+        continue;
+      }
+      keys.set(id, p);
+      if (p.vendorId !== v.id || p.itemId !== i.id || p.vendorName !== v.name || p.itemName !== i.name || p.id !== id) {
+        p.vendorId = v.id;
+        p.itemId = i.id;
         p.vendorName = v.name;
-        changed = true;
-      }
-      if (i && p.itemName !== i.name) {
         p.itemName = i.name;
-        changed = true;
-      }
-      const id = p.vendorId && p.itemId ? lineKey(p.vendorId, p.itemId, p.brand) : "";
-      if (id && p.id !== id) {
         p.id = id;
-        changed = true;
-      }
-      if (changed) {
-        stamp(p);
-        db.touch("prices", p);
+        mark("prices", p);
       }
     }
+    const seen = /* @__PURE__ */ new Set(), gone = /* @__PURE__ */ new Set();
+    for (const r of db.rows("stock")) {
+      if (r.id && !seen.has(r.id)) {
+        seen.add(r.id);
+        if (!I.id.has(r.itemId)) gone.add(r.itemName || r.itemId);
+        continue;
+      }
+      if (!r.itemName && !r.qty) continue;
+      const i = I.name.get(lc(r.itemName));
+      r.id = "";
+      r.itemId = "";
+      if (!i) {
+        issues.push(`${at("stock", r)}: item \u201C${r.itemName}\u201D is not in the Items tab.`);
+        continue;
+      }
+      if (!r.qty) {
+        issues.push(`${at("stock", r)}: the quantity is empty.`);
+        continue;
+      }
+      r.type = /^out$/i.test(r.type) ? "OUT" : "ADJUST";
+      if (r.type === "OUT") r.qty = Math.abs(r.qty);
+      r.id = host.uuid();
+      r.itemId = i.id;
+      r.itemName = i.name;
+      r.receiptId = "";
+      r.grnNo = "";
+      r.brand = normBrand(r.brand);
+      r.date = r.date || now.slice(0, 10);
+      r.by = r.by || "sheet";
+      seen.add(r.id);
+      mark("stock", r);
+    }
+    for (const i of items) if (i.name && i.pack && !parsePack(i.pack, i.unit)) issues.push(`${at("items", i)}: Pack Size \u201C${i.pack}\u201D is not understood. Write it like \u201C1 roll = 25 mtr\u201D, \u201C1 drum = 25 kg\u201D or \u201C1 sheet = 48 x 72 inch\u201D; one side must be the item's unit (${i.unit}).`);
+    gone.forEach((n) => issues.push(`Items: \u201C${n}\u201D has stock entries but its row was deleted. Type the item again only if it is new; to hide an item set Active to No.`));
+    for (const u of db.rows("users")) if (u.loginId && lc(u.role) !== "admin" && !db.rows("roles").some((r) => lc(r.role) === lc(u.role))) issues.push(`${at("users", u)}: role \u201C${u.role}\u201D is not in the Roles tab.`);
+    for (const k of ["vendors", "items", "prices", "stock", "roles"]) for (const r of db.rows(k)) if (r.__bad) issues.push(`${at(k, r)}: ${r.__bad.join(" and ")} must be a number.`);
+    Object.keys(changed).forEach((k) => {
+      const ok = changed[k].filter((r) => !r.__bad);
+      if (ok.length) db.touchAll(k, ok);
+    });
+    return issues;
+  }
+  function tidy(host) {
+    for (const k of Object.keys(TABLES)) host.dress(def(k).sheet, dressOf(k));
+  }
+  function checkSheet(host) {
+    const l = repairHandTypedRows(host, new Db(host));
+    host.bumpStamp();
+    return l;
   }
   function bootstrap(host, db, user, all) {
-    repairHandTypedRows(host, db);
+    const issues = repairHandTypedRows(host, db);
     const s = settingsOf(db);
     const recent = Math.max(1, Number(s.RecentMonths) || 6);
     const cutoff = monthsAgo(host.now().slice(0, 10), recent);
@@ -1464,7 +1756,7 @@ var Core = (() => {
     const settledReceipt = (r) => r.accepted && (paid.get(r.id) || 0) >= r.payable - 0.01;
     const settledPO = (po) => {
       const ls = linesByPO.get(po.id) || [];
-      return po.status === "Sent to Vendor" && ls.length > 0 && ls.every((l) => (inQty.get(lineKey(po.id, l.itemId, l.brand)) || 0) >= l.qty) && (receiptsByPO.get(po.id) || []).every(settledReceipt);
+      return po.status === "Sent to Vendor" && ls.length > 0 && ls.every((l) => (inQty.get(lineKey(po.id, l.itemId, l.brand)) || 0) >= l.qty - 1e-6) && (receiptsByPO.get(po.id) || []).every(settledReceipt);
     };
     const poIn = new Set(pos.filter((p) => all || p.date >= cutoff || !settledPO(p)).map((p) => p.id));
     const rcIn = new Set(receipts.filter((r) => r.poId ? poIn.has(r.poId) : all || r.invoiceDate >= cutoff || !settledReceipt(r)).map((r) => r.id));
@@ -1473,11 +1765,11 @@ var Core = (() => {
     const shown = {};
     stockOut.forEach((x) => {
       const k = stockKey(x.itemId, x.brand);
-      shown[k] = r22((shown[k] || 0) + signed(x));
+      shown[k] = q6((shown[k] || 0) + signed(x));
     });
     const stockBase = {};
     Object.keys(full).forEach((k) => {
-      stockBase[k] = r22(full[k] - (shown[k] || 0));
+      stockBase[k] = q6(full[k] - (shown[k] || 0));
     });
     const data = {
       items: db.rows("items").filter((r) => r.id).map(clean),
@@ -1499,7 +1791,9 @@ var Core = (() => {
       stockBase,
       partial: !all && (poIn.size < pos.length || rcIn.size < receipts.length || stockOut.length < stock.length),
       cutoff,
-      stamp: host.stamp()
+      stamp: host.stamp(),
+      server: SERVER_VERSION,
+      ...user.permissions.indexOf("master.manage") >= 0 && issues.length ? { issues: issues.slice(0, 50) } : {}
     };
   }
   function sanitize(k, row) {
@@ -1642,7 +1936,7 @@ var Core = (() => {
         if (pl.price !== s.price) bad("Receipt price must equal the PO price");
         const it = db.find("items", s.itemId);
         if (s.taxRate !== itemTaxRate(it && it.tax, parseRates(settingsOf(db).TaxRates))) bad("Tax % comes from the Items tab and cannot be changed here", "ERROR");
-        if (!(s.qty > 0) || s.qty > pl.qty - receivedQty(db, po.id, s.itemId, s.brand) + 1e-9) bad("Received quantity is more than the pending PO quantity", "ERROR");
+        if (!(s.qty > 0) || s.qty > pl.qty - receivedQty(db, po.id, s.itemId, s.brand) + 1e-6) bad("Received quantity is more than the pending PO quantity", "ERROR");
         sub += s.qty * s.price;
         tax += s.qty * s.price * s.taxRate / 100;
       }
@@ -1695,7 +1989,7 @@ var Core = (() => {
           if (s.type !== "OUT" || !(s.qty > 0) || !s.toDept) bad("Enter quantity and who the stock is issued to", "ERROR");
           const k = stockKey(s.itemId, s.brand);
           out[k] = (out[k] || 0) + s.qty;
-          if (out[k] > (bal[k] || 0) + 1e-9) bad(`Only ${bal[k] || 0} ${item.unit} of ${item.name}${normBrand(s.brand) ? " (" + normBrand(s.brand) + ")" : ""} in stock`, "ERROR");
+          if (out[k] > (bal[k] || 0) + 1e-6) bad(`Only ${bal[k] || 0} ${item.unit} of ${item.name}${normBrand(s.brand) ? " (" + normBrand(s.brand) + ")" : ""} in stock`, "ERROR");
         } else if (s.type !== "ADJUST" || !s.qty || !s.note) bad("Adjustments need a quantity (+/-) and a reason", "ERROR");
         if (s.price && user.permissions.indexOf("master.manage") < 0) bad("Stock prices are picked automatically (FIFO); only the quantity can be entered", "ERROR");
       }
@@ -1777,6 +2071,8 @@ var Core = (() => {
     const applied = [];
     const deleted = [];
     for (const table of APPLY_ORDER) {
+      const bulk = ops.length > 5 && (table === "stock" || table === "items");
+      const queue = [];
       for (const o of ops) {
         if (o.table !== table || o.t !== "upsert") continue;
         const d = def(table);
@@ -1804,9 +2100,11 @@ var Core = (() => {
         if (table === "stock") e.by = user.name;
         if (table === "poLines" && o.row.queryStatus === "Open") e.queryBy = user.name;
         fillNames(db, table, e, v);
-        db.put(table, e);
+        if (bulk) queue.push(e);
+        else db.put(table, e);
         applied.push({ table, row: clean(e) });
       }
+      if (queue.length) db.putAll(table, queue);
     }
     for (const o of ops) {
       if (o.t !== "delete") continue;
@@ -1847,13 +2145,13 @@ var Core = (() => {
     return { fileId: f.id, name: safe };
   }
   function usersList(db) {
-    return { users: db.rows("users").map((u) => ({ loginId: u.loginId, name: u.name, role: u.role, department: u.department, level: u.level, reportsTo: u.reportsTo, active: u.active })), roles: db.rows("roles").map((r) => ({ role: r.role, level: r.level })) };
+    return { users: db.rows("users").map((u) => ({ hasPassword: !!String(u.password).trim(), loginId: u.loginId, name: u.name, role: u.role, department: u.department, level: u.level, reportsTo: u.reportsTo, active: u.active })), roles: db.rows("roles").map((r) => ({ role: r.role, level: r.level })) };
   }
   var text100 = (s) => {
     const v = String(s != null ? s : "").slice(0, 100);
     return /^[=+@]/.test(v) ? " " + v : v;
   };
-  function usersSave(db, req) {
+  function usersSave(host, db, req) {
     const u = req.user || {};
     const id = String(u.loginId || "").trim();
     if (!/^[A-Za-z0-9._-]{3,30}$/.test(id)) throw new ApiError("Login ID: 3-30 letters, numbers, . _ -");
@@ -1871,6 +2169,7 @@ var Core = (() => {
       reportsTo: text100(u.reportsTo),
       active: u.active !== false
     });
+    if (u.password) host.cacheRemove("fail:" + lc(id));
   }
   function changePassword(db, user, req) {
     const u = db.rows("users").find((r) => r.loginId === user.loginId);
@@ -1881,7 +2180,7 @@ var Core = (() => {
   function handle(host, req) {
     try {
       if (!req || typeof req !== "object") throw new ApiError("Bad request");
-      if (req.action === "ping") return { ok: true, pong: true };
+      if (req.action === "ping") return { ok: true, pong: true, server: SERVER_VERSION };
       if (!host.read(TABLES.users.sheet).length) throw new ApiError("The Sheet is not set up yet. Run setup() in Apps Script first.", "SETUP");
       const fresh = () => new Db(host);
       switch (req.action) {
@@ -1891,7 +2190,9 @@ var Core = (() => {
           host.cacheRemove("sess:" + req.token);
           return { ok: true };
         case "stamp": {
-          if (!host.cacheGet("sess:" + req.token)) throw new ApiError("Session expired. Please log in again.", "AUTH");
+          const who = host.cacheGet("sess:" + req.token);
+          if (!who) throw new ApiError("Session expired. Please log in again.", "AUTH");
+          host.cachePut("sess:" + req.token, who, SESSION_TTL);
           return { ok: true, stamp: host.stamp() };
         }
         case "bootstrap":
@@ -1936,7 +2237,7 @@ var Core = (() => {
             const d = fresh();
             const u = authenticate(host, d, req.token);
             need(u, "users.manage");
-            usersSave(d, req);
+            usersSave(host, d, req);
             d.append("log", { id: host.uuid(), time: host.now(), user: u.name, role: u.role, action: "users.save", event: "", ref: "", detail: "user " + String((_a = req.user) == null ? void 0 : _a.loginId) });
             host.bumpStamp();
             return { ok: true, ...usersList(d) };
@@ -2033,6 +2334,7 @@ var Core = (() => {
     mergeCaHoIntoAdmin(host);
     fillDefaultScreens(host);
     standardiseDates(host);
+    tidy(host);
     return "Setup complete.";
   }
   function loadSample(host, today, full = false) {

@@ -1,3 +1,4 @@
+import { parsePack } from '../shared/pack';
 import { AppState, PurchaseOrder } from '../types';
 import { cfg } from '../config';
 import { fetchHistory } from '../store';
@@ -52,7 +53,7 @@ export async function makePoPdf(s: AppState, po: PurchaseOrder): Promise<{ data:
       name: v?.name ?? '(vendor)', contact: v?.contact ?? '', email: v?.email ?? '', phone: v?.whatsapp ?? '',
       address: [v?.address, v?.city, v?.state].filter(Boolean).join(', '), gstin: v?.gstin ?? '', pan: v?.pan ?? '', msme: !!v?.msme, msmeType: v?.msmeType ?? '', udyamNo: v?.udyamNo ?? '',
     },
-    lines: po.lines.map(l => ({ name: itemOf(s, l.itemId)?.name ?? l.itemId, brand: l.brand ?? '', unit: itemOf(s, l.itemId)?.unit ?? '', qty: l.qty, price: l.price })),
+    lines: po.lines.map(l => ({ name: packed(itemOf(s, l.itemId), l.qty) || l.itemId, brand: l.brand ?? '', unit: itemOf(s, l.itemId)?.unit ?? '', qty: l.qty, price: l.price })),
     approvals,
     standardTerms: split(st.PoTerms),
     draft: !issued,
@@ -71,4 +72,12 @@ export function downloadPdf(data: Uint8Array, filename: string) {
 /** Open in a new tab instead of downloading (handy for a quick look). */
 export function openPdf(data: Uint8Array) {
   window.open(URL.createObjectURL(new Blob([data as BlobPart], { type: 'application/pdf' })), '_blank');
+}
+
+/** The vendor sees the roll count or sheet size next to the quantity. */
+function packed(i: { name: string; unit: string; pack?: string } | undefined, qty: number): string {
+  if (!i) return '';
+  const p = parsePack(i.pack, i.unit);
+  if (p?.kind === 'big' && Number.isInteger(Math.round((qty / p.size) * 1e6) / 1e6)) return `${i.name} (${Math.round(qty / p.size)} ${p.name} x ${p.size} ${i.unit})`;
+  return p ? `${i.name} (${i.pack!.trim()})` : i.name;
 }

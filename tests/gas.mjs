@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 
+const chain = (o) => new Proxy(o, { get: (t, p) => (p in t ? t[p] : typeof p === 'symbol' ? undefined : () => chain(t)) });
 function makeEnv() {
 const grids = new Map([['Sheet1', { rows: [], color: '' }]]);
 const calls = { n: 0 };   // every call into the fake Sheets API (each is a slow network round trip on the real one)
@@ -13,17 +14,19 @@ const mkSheet = (name) => {
   const g = grids.get(name);
   if (g.obj) return g.obj; // stable identity, like the real API
   const ensure = (r, c) => { while (g.rows.length < r) g.rows.push([]); g.rows.forEach(row => { while (row.length < c) row.push(''); }); };
-  const range = (r, c, nr = 1, nc = 1) => ({
+  const range = (r, c, nr = 1, nc = 1) => chain({ setDataValidation: (v) => { (g.dv = g.dv || {})[c] = v; }, setNote: (v) => { (g.notes = g.notes || {})[c] = v; },
     getValues: C(() => { ensure(r + nr - 1, c + nc - 1); return Array.from({ length: nr }, (_, i) => g.rows[r - 1 + i].slice(c - 1, c - 1 + nc)); }),
     setValues: C((v) => { ensure(r + nr - 1, c + nc - 1); v.forEach((row, i) => row.forEach((x, j) => { g.rows[r - 1 + i][c - 1 + j] = x; })); return range(r, c, nr, nc); }),
     setValue: (x) => { ensure(r, c); g.rows[r - 1][c - 1] = x; return range(r, c, nr, nc); },
     setFontWeight: () => range(r, c, nr, nc), setBackground: () => range(r, c, nr, nc), setNumberFormat: () => range(r, c, nr, nc),
   });
-  return (g.obj = {
+  return (g.obj = chain({
+    getFilter: () => g.filter, hideColumns: (c) => { (g.hidden = g.hidden || new Set()).add(c); },
+    insertColumnAfter: (c) => { ensure(1, 1); g.rows.forEach(r => r.splice(c, 0, '')); },
     setFrozenRows: () => {}, setTabColor: (c) => { g.color = c; }, getLastColumn: C(() => Math.max(0, ...g.rows.map(r => r.length))),
     getLastRow: C(() => g.rows.filter(r => r.some(x => x !== '')).length), getMaxRows: () => Math.max(g.rows.length, 1000), getRange: C(range),
     getDataRange: C(() => range(1, 1, g.rows.length, Math.max(1, ...g.rows.map(r => r.length)))), deleteRow: (i) => { g.rows.splice(i - 1, 1); },
-  });
+  }));
 };
 const ss = {
   getId: () => 'BOOK1', getName: () => 'Little Nap ERP', getUrl: () => 'https://docs.google.com/spreadsheets/d/BOOK1', getSpreadsheetTimeZone: () => 'Asia/Kolkata',
@@ -33,7 +36,7 @@ const ss = {
 const props = {}, cache = new Map(), triggers = [], copies = [];
 let updated = 1;
 const ctx = {
-  SpreadsheetApp: { getActiveSpreadsheet: () => ss, openById: () => ss, getUi: () => ({ ButtonSet: { YES_NO: 'YES_NO' }, Button: { YES: 'YES' }, alert: (...a) => (a.length === 3 ? uiAnswer : undefined) }) },
+  SpreadsheetApp: { newDataValidation: () => { const o = {}; const b = { requireValueInList: (l) => { o.list = l; return b; }, requireValueInRange: () => { o.range = true; return b; }, setAllowInvalid: () => b, build: () => o }; return b; }, getActiveSpreadsheet: () => ss, openById: () => ss, getUi: () => ({ ButtonSet: { YES_NO: 'YES_NO' }, Button: { YES: 'YES' }, alert: (...a) => (a.length === 3 ? uiAnswer : undefined) }) },
   PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] ?? null, setProperty: (k, v) => { props[k] = v; } }) },
   CacheService: { getScriptCache: () => ({ get: k => cache.get(k) ?? null, put: (k, v) => cache.set(k, v), remove: k => cache.delete(k) }) },
   LockService: { getScriptLock: () => ({ waitLock: () => {}, releaseLock: () => {} }) },
@@ -66,6 +69,26 @@ assert.equal([...grids.keys()].length, 12, 'exactly 12 tabs, no leftover Sheet1:
 assert.equal(grids.get('Users').color, '#e69138'); assert.equal(grids.get('Vendors').color, '#38761d'); assert.equal(grids.get('Stock').color, '#999999');
 assert.equal(grids.get('Vendors').rows.length, 1, 'no sample data: only the header row');
 
+{ // made for people: drop-downs, notes, technical columns out of sight; running setup again changes nothing
+  const col = (t, h) => grids.get(t).rows[0].indexOf(h) + 1;
+  for (const [t, h] of [['Prices', 'Item ID'], ['Prices', 'Key (auto)'], ['Items', 'Version'], ['Stock', 'Key']]) assert.ok(grids.get(t).hidden.has(col(t, h)), t + ' ' + h + ' hidden');
+  assert.ok(!grids.get('Prices').hidden.has(col('Prices', 'Vendor Name')));
+  assert.ok(grids.get('Prices').dv[col('Prices', 'Item Name')].range && grids.get('Users').dv[col('Users', 'Role')].range);
+  assert.deepEqual([...grids.get('Items').dv[col('Items', 'Active (Yes/No)')].list], ['Yes', 'No']);
+  assert.match(grids.get('Users').notes[col('Users', 'Password')], /long code/);
+  const before = JSON.stringify([...grids].map(([n, x]) => [n, x.rows]));
+  vm.runInContext('setup()', ctx); vm.runInContext('tidySheet()', ctx);
+  assert.equal(JSON.stringify([...grids].map(([n, x]) => [n, x.rows])), before);
+}
+{ // a sheet from the previous version: new columns land next to their neighbours and no value moves to a wrong heading
+  const e = makeEnv(); vm.runInContext('setup()', e.ctx);
+  const it = e.grids.get('Items'), drop = ['Item Code', 'Group', 'Daily Use', 'Lead Time (days)', 'Safety Factor'];
+  const keep = it.rows[0].map((h, i) => [h, i]).filter(([h]) => !drop.includes(h)); it.rows[0] = keep.map(x => x[0]);
+  it.rows.length = 1; it.rows.push(it.rows[0].map(h => 'v:' + h));
+  vm.runInContext('setup()', e.ctx);
+  assert.equal(it.rows[0].indexOf('Item Code'), it.rows[0].indexOf('Item Name') + 1);
+  it.rows[0].forEach((h, i) => assert.equal(it.rows[1][i], drop.includes(h) ? '' : 'v:' + h, h));
+}
 assert.match(post({ action: 'login', loginId: 'admin', password: 'x' }).error, /No password/);
 const hdr = grids.get('Users').rows[0];
 grids.get('Users').rows[1][hdr.indexOf('Password')] = 'First-Pass-1';
