@@ -42,7 +42,7 @@ export async function makePoPdf(s: AppState, po: PurchaseOrder): Promise<{ data:
   const st = cfg.settings;
   const approvals = history.filter(h => /^approved/i.test(h.text) && h.by && h.by !== 'System').sort((x, y) => x.time.localeCompare(y.time))
     .map(h => ({ by: h.by, date: h.time.slice(0, 10) }));
-  const issued = po.status === 'Approved' || po.status === 'Sent to Vendor';
+  const issued = ['Approved', 'Sent to Vendor', 'Closed'].includes(po.status);
   const doc: PoDoc = {
     company: { brandName: cfg.company, signatory: st.PoSignatory || 'Authorised Signatory' },
     po: {

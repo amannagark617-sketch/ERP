@@ -3,6 +3,7 @@
  * and unchanged in the tests (with an in-memory Host). The environment is injected through `Host`.
  */
 import { parsePack, q6 } from './pack';
+import { FifoBase, fifoEvent, runFifo } from './fifo';
 import { DATA_TABLES, Dress, TABLES, TableKey, allCols, def, dressOf, fromSheet, toSheet } from './schema';
 import { parseDateTime, showDate, showDateTime } from './dates';
 import { itemTaxRate, parseRates } from './tax';
@@ -14,14 +15,18 @@ import { lineKey, normBrand, sameBrand, stockKey } from './keys';
 import { DEFAULT_SCREENS, PREVIOUS_DEFAULT_SCREENS, parseScreens } from './screens';
 import { SAMPLE_USER_PREFIX, sampleData, sampleUsers } from './sample';
 
+export interface RowId { header: string; value: string }
 export interface Host {
   now(): string;                                   // ISO timestamp
   uuid(): string;
   ensureSheet(name: string, headers: string[], textHeaders: string[], color: string): void;
   read(name: string): Record<string, any>[];       // header → value, plus __row (1-based sheet row index of the data row)
   append(name: string, row: Record<string, any>): number; // returns new row index
-  update(name: string, rowIdx: number, row: Record<string, any>): void;
-  remove(name: string, rowIdx: number): void;
+  /** `was` = what the ID cell of that row held when it was read. If somebody sorted the tab meanwhile, the row is looked up again. */
+  update(name: string, rowIdx: number, row: Record<string, any>, was?: RowId): void;
+  remove(name: string, rowIdx: number, was?: RowId): void;
+  /** only the rows whose `header` cell equals `value`, without reading the whole tab */
+  findRows(name: string, header: string, value: string): Record<string, any>[];
   renameHeader(sheet: string, from: string, to: string): void;  // rename a column header in place (keeps its data)
   withLock<T>(fn: () => T): T;
   cacheGet(key: string): string | null;
@@ -31,7 +36,7 @@ export interface Host {
   readFile(id: string): { name: string; mime: string; base64: string };
   appendMany(name: string, rows: Record<string, any>[]): number;            // several new rows in one go; returns the first row index
   dress(name: string, cols: Dress[]): void;                                // drop-downs, notes, hidden technical columns
-  updateMany(name: string, rows: { idx: number; row: Record<string, any> }[]): void;
+  updateMany(name: string, rows: { idx: number; row: Record<string, any>; was?: RowId }[]): void;
   stamp(): string;                                 // changes whenever the spreadsheet changes (cheap check for "is there news?")
   bumpStamp(): void;
 }
@@ -48,11 +53,11 @@ const ADMIN_LEVEL = 5; // users at this level or above have every capability (ex
 
 /** What each capability column in the Roles tab allows. */
 const CAPS: Record<string, string[]> = {
-  cPo: ['po.save', 'po.submit', 'po.send', 'query.raise'],
+  cPo: ['po.save', 'po.submit', 'po.send', 'po.close', 'query.raise'],
   cAdvance: ['advance.pay'],
-  cReceive: ['receipt.create', 'query.raise'],
-  cIssue: ['stock.issue'],
-  cAdjust: ['stock.adjust'],
+  cReceive: ['receipt.create', 'receipt.correct', 'query.raise'],
+  cIssue: ['stock.issue', 'stock.return'],
+  cAdjust: ['stock.adjust', 'receipt.correct'],
   cPay: ['invoice.accept', 'payment.make', 'opening.add'],
   cMaster: ['master.manage'],
   cUsers: ['users.manage'],
@@ -66,12 +71,15 @@ const ACTIONS: Record<string, { tables: TableKey[]; edit: TableKey[] }> = {
   'po.reject': { tables: ['pos'], edit: ['pos'] },
   'po.send': { tables: ['pos'], edit: ['pos'] },
   'advance.pay': { tables: ['pos', 'payments'], edit: ['pos'] },
-  'receipt.create': { tables: ['receipts', 'stock', 'poLines', 'pos'], edit: ['poLines', 'pos'] },
+  'po.close': { tables: ['pos'], edit: ['pos'] },
+  'receipt.create': { tables: ['receipts', 'stock', 'pos'], edit: ['pos'] },
+  'receipt.correct': { tables: ['receipts', 'stock'], edit: ['receipts', 'stock'] },
   'invoice.accept': { tables: ['receipts'], edit: ['receipts'] },
   'payment.make': { tables: ['payments'], edit: [] },
   'opening.add': { tables: ['receipts'], edit: [] },
   'query.raise': { tables: ['poLines'], edit: ['poLines'] },
   'stock.issue': { tables: ['stock'], edit: [] },
+  'stock.return': { tables: ['stock'], edit: [] },
   'stock.adjust': { tables: ['stock'], edit: [] },
   'master.manage': { tables: ['vendors', 'items', 'prices', 'poLines'], edit: ['vendors', 'items', 'prices', 'poLines'] },
 };
@@ -81,45 +89,87 @@ const APPLY_ORDER: TableKey[] = ['vendors', 'items', 'prices', 'pos', 'poLines',
 // ---------------------------------------------------------------- data access
 class Db {
   private cache: Partial<Record<TableKey, any[]>> = {};
+  /** How to take back what this request has written so far (a save is all or nothing). */
+  private undo: (() => void)[] | null = null;
   constructor(private host: Host) {}
   rows(k: TableKey): any[] {
     if (!this.cache[k]) {
       const d = def(k);
-      this.cache[k] = this.host.read(d.sheet).map(raw => ({ ...fromSheet(d, raw), __row: raw.__row }));
+      this.cache[k] = this.host.read(d.sheet).map(raw => ({ ...fromSheet(d, raw), __row: raw.__row, __key: String(raw[this.idHeader(k)] ?? '').trim() }));
     }
     return this.cache[k]!;
+  }
+  private idHeader(k: TableKey) { const d = def(k); return allCols(d).filter(c => c.key === d.id)[0].header; }
+  private was(k: TableKey, r: any): RowId { return { header: this.idHeader(k), value: r.__key || '' }; }
+  /** Runs the writes; if one of them fails, everything written before it is put back. */
+  atomic(fn: () => void) {
+    this.undo = [];
+    try { fn(); } catch (e) {
+      const list = this.undo.reverse(); this.undo = null;
+      list.forEach(f => { try { f(); } catch { /* the original error is what matters */ } });
+      throw e;
+    }
+    this.undo = null;
   }
   find(k: TableKey, id: string) { return id ? this.rows(k).find(r => r[def(k).id] === id) : undefined; }
   put(k: TableKey, e: any) {
     const d = def(k);
     const rows = this.rows(k);
     const i = rows.findIndex(r => r[d.id] === e[d.id]);
-    if (i >= 0) { this.host.update(d.sheet, rows[i].__row, toSheet(d, e)); rows[i] = { ...e, __row: rows[i].__row }; }
-    else rows.push({ ...e, __row: this.host.append(d.sheet, toSheet(d, e)) });
+    if (i >= 0) {
+      const old = rows[i], back = toSheet(d, old);
+      if (this.undo) this.undo.push(() => this.host.update(d.sheet, old.__row, back, { header: this.idHeader(k), value: String(e[d.id]) }));
+      this.host.update(d.sheet, old.__row, toSheet(d, e), this.was(k, old));
+      rows[i] = { ...e, __row: old.__row, __key: e[d.id] };
+    } else {
+      const at = this.host.append(d.sheet, toSheet(d, e));
+      if (this.undo) this.undo.push(() => this.host.remove(d.sheet, at, { header: this.idHeader(k), value: String(e[d.id]) }));
+      rows.push({ ...e, __row: at, __key: e[d.id] });
+    }
   }
   /** Many rows of one table: new ones are written with one call, changed ones after a single read (a stock count or import would otherwise take minutes). */
   putAll(k: TableKey, list: any[]) {
     const d = def(k);
     const rows = this.rows(k);
     const at = new Map<string, number>(rows.map((r, i) => [r[d.id], i] as [string, number]));
-    const fresh: any[] = [], changed: { idx: number; row: Record<string, any> }[] = [];
+    const fresh: any[] = [], changed: { idx: number; row: Record<string, any>; was: RowId }[] = [], back: { idx: number; row: Record<string, any> }[] = [];
     for (const e of list) {
       const i = at.get(e[d.id]);
       if (i === undefined) fresh.push(e);
-      else { changed.push({ idx: rows[i].__row, row: toSheet(d, e) }); rows[i] = { ...e, __row: rows[i].__row }; }
+      else {
+        back.push({ idx: rows[i].__row, row: toSheet(d, rows[i]) });
+        changed.push({ idx: rows[i].__row, row: toSheet(d, e), was: this.was(k, rows[i]) });
+        rows[i] = { ...e, __row: rows[i].__row, __key: e[d.id] };
+      }
     }
-    if (changed.length) this.host.updateMany(d.sheet, changed);
-    if (fresh.length) { const first = this.host.appendMany(d.sheet, fresh.map(e => toSheet(d, e))); fresh.forEach((e, n) => rows.push({ ...e, __row: first + n })); }
+    if (changed.length) {
+      if (this.undo) this.undo.push(() => this.host.updateMany(d.sheet, back));
+      this.host.updateMany(d.sheet, changed);
+    }
+    if (fresh.length) {
+      const first = this.host.appendMany(d.sheet, fresh.map(e => toSheet(d, e)));
+      if (this.undo) this.undo.push(() => { for (let n = fresh.length - 1; n >= 0; n--) this.host.remove(d.sheet, first + n); });
+      fresh.forEach((e, n) => rows.push({ ...e, __row: first + n, __key: e[d.id] }));
+    }
   }
   /** Add a brand-new row WITHOUT reading the table first (the Log is append-only and by far the biggest tab). */
   append(k: TableKey, e: any) { this.host.append(def(k).sheet, toSheet(def(k), e)); }
   /** Rewrite one row that is already loaded. */
-  touch(k: TableKey, row: any) { this.host.update(def(k).sheet, row.__row, toSheet(def(k), row)); }
+  touch(k: TableKey, row: any) { this.host.update(def(k).sheet, row.__row, toSheet(def(k), row), this.was(k, row)); }
   /** Rewrite rows that are already loaded (used to complete rows typed by hand; 500 pasted rows must not take 500 trips). */
-  touchAll(k: TableKey, rows: any[]) { this.host.updateMany(def(k).sheet, rows.map(r => ({ idx: r.__row, row: toSheet(def(k), r) }))); }
+  touchAll(k: TableKey, rows: any[]) { this.host.updateMany(def(k).sheet, rows.map(r => ({ idx: r.__row, row: toSheet(def(k), r), was: this.was(k, r) }))); rows.forEach(r => { r.__key = r[def(k).id]; }); }
+  del(k: TableKey, id: string) {
+    const d = def(k), rows = this.rows(k), i = rows.findIndex(r => r[d.id] === id);
+    if (i < 0) return;
+    const old = rows[i], back = toSheet(d, old);
+    this.host.remove(d.sheet, old.__row, this.was(k, old));
+    if (this.undo) this.undo.push(() => { this.host.append(d.sheet, back); });
+    rows.splice(i, 1);
+    rows.forEach(r => { if (r.__row > old.__row) r.__row -= 1; });
+  }
 }
 
-const clean = (e: any) => { const { __row, __bad, ...rest } = e; return rest; };
+const clean = (e: any) => { const { __row, __bad, __key, ...rest } = e; return rest; };
 const lc = (s: any) => String(s ?? '').trim().toLowerCase();
 const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
@@ -186,16 +236,19 @@ function login(host: Host, db: Db, req: any) {
   if (!u.active) throw new ApiError('This login is switched off. Ask the Admin to set Active to Yes.', 'AUTH');
   const user = buildUser(db, u);
   const token = host.uuid().replace(/-/g, '') + host.uuid().replace(/-/g, '');
-  host.cachePut('sess:' + token, u.loginId, SESSION_TTL);
+  host.cachePut('sess:' + token, sessionOf(db.rows('users').find(r => r.loginId === u.loginId)!), SESSION_TTL);
   // The first screen's data comes with the login, so signing in takes one trip instead of two
   return { token, user, ...(req.boot ? { boot: bootstrap(host, db, user, false) } : {}) };
 }
 
+/** A session belongs to one password: setting a new one signs every other device out (lost phone). */
+const sessionOf = (u: any) => u.loginId + '|' + String(u.password).slice(-12);
+
 function authenticate(host: Host, db: Db, token: any): User {
-  const loginId = token ? host.cacheGet('sess:' + token) : null;
-  const u = loginId && db.rows('users').find(r => r.loginId === loginId);
+  const sess = token ? host.cacheGet('sess:' + token) : null;
+  const u = sess && db.rows('users').find(r => r.loginId && sessionOf(r) === sess);
   if (!u || !u.active) throw new ApiError('Session expired. Please log in again.', 'AUTH');
-  host.cachePut('sess:' + token, u.loginId, SESSION_TTL); // stays signed in while the app is in use
+  host.cachePut('sess:' + token, sess, SESSION_TTL); // stays signed in while the app is in use
   return buildUser(db, u);
 }
 
@@ -218,6 +271,21 @@ function receivedQty(db: Db, poId: string, itemId: string, brand?: string): numb
   return db.rows('stock').filter(s => s.type === 'IN' && s.itemId === itemId && sameBrand(s.brand, brand) && ids.has(s.receiptId)).reduce((a, s) => a + s.qty, 0);
 }
 
+/** The years that are not sent to the app, summed up: what is left of each batch and what it cost. */
+function olderBatches(db: Db, rows: any[]): Record<string, FifoBase> {
+  if (!rows.length) return {};
+  const live = new Set(db.rows('vendors').filter(v => v.active).map(v => v.id)), list: Record<string, number> = {};
+  db.rows('prices').forEach(p => { const k = stockKey(p.itemId, p.brand); if (p.price > 0 && live.has(p.vendorId) && !(list[k] <= p.price)) list[k] = p.price; });
+  const run = runFifo(rows.map(fifoEvent), k => list[k]), out: Record<string, FifoBase> = {};
+  Object.keys(run.batches).forEach(k => {
+    out[k] = { b: run.batches[k].filter(b => b.remaining > 0).map(b => (b.unknownCost ? [b.date, b.remaining, 0, 1] : [b.date, b.remaining, b.price]) as FifoBase['b'][number]) };
+    if (run.last[k]) out[k].last = run.last[k];
+    if (run.owed[k]) out[k].owed = run.owed[k];
+  });
+  rows.forEach(x => { const o = out[stockKey(x.itemId, x.brand)]; if (o && (x.type !== 'ADJUST' || !o.moved) && (!o.moved || x.date > o.moved)) o.moved = x.date; });
+  return out;
+}
+
 // ---------------------------------------------------------------- reads
 function monthsAgo(today: string, n: number): string {
   const d = new Date(today + 'T00:00:00Z');
@@ -229,8 +297,9 @@ function monthsAgo(today: string, n: number): string {
  * The Sheet is the master: whatever a person types there is taken over. Rows typed, copied or changed by hand are completed here,
  * and anything that cannot be understood is returned as a plain sentence (shown to the Admin) instead of being ignored silently.
  */
-function repairHandTypedRows(host: Host, db: Db): string[] {
+function repairHandTypedRows(host: Host, db: Db, write: boolean): { issues: string[]; todo: boolean } {
   const now = host.now(), issues: string[] = [];
+  const born = new Set<any>(); // rows that get their ID right now
   const changed: Partial<Record<TableKey, any[]>> = {};
   const mark = (k: TableKey, r: any) => { r._v = (r._v || 0) + 1; r._at = now; r._by = 'sheet'; const l = changed[k] || (changed[k] = []); if (l.indexOf(r) < 0) l.push(r); };
   const at = (k: TableKey, r: any) => `${def(k).sheet} row ${r.__row}`;
@@ -238,7 +307,11 @@ function repairHandTypedRows(host: Host, db: Db): string[] {
   for (const k of ['vendors', 'items'] as TableKey[]) {
     const d = def(k), rows = db.rows(k), nameCol = k === 'items' ? 'itemName' : 'vendorName';
     const byId = new Map<string, any>(), names = new Map<string, any>();
-    let n = rows.reduce((m, r) => Math.max(m, Number(String(r[d.id]).replace(/\D/g, '')) || 0), 0);
+    // The next free number also counts IDs that only the history still knows: a deleted item's ID must never come back with its old stock
+    const ref = k === 'items' ? 'itemId' : 'vendorId', num = new RegExp('^' + d.autoId + '(\\d{1,9})$');
+    const users: TableKey[] = k === 'items' ? ['prices', 'poLines', 'stock'] : ['prices', 'pos', 'receipts'];
+    const top = (list: any[], key: string) => list.reduce((m, r) => { const x = num.exec(String(r[key])); return x ? Math.max(m, Number(x[1])) : m; }, 0);
+    let n = Math.max(top(rows, d.id), ...users.map(t => top(db.rows(t), ref)));
     for (const r of rows) {
       const twin = r[d.id] && byId.get(r[d.id]);
       if (twin) { // a row was copied together with its hidden ID: the copy becomes a new entry, the original keeps its history
@@ -250,7 +323,7 @@ function repairHandTypedRows(host: Host, db: Db): string[] {
     }
     for (const r of rows) {
       if (!r.name) { issues.push(`${at(k, r)}: the name is empty.`); continue; }
-      if (!r[d.id]) { r[d.id] = d.autoId! + ++n; mark(k, r); }
+      if (!r[d.id]) { r[d.id] = d.autoId! + ++n; born.add(r); mark(k, r); }
       const same = names.get(lc(r.name));
       if (same) issues.push(`${at(k, r)}: “${r.name}” is also in row ${same.__row}. Keep one, or give them different names.`); else names.set(lc(r.name), r);
     }
@@ -259,7 +332,9 @@ function repairHandTypedRows(host: Host, db: Db): string[] {
   const index = (rows: any[]) => { const id = new Map<string, any>(), name = new Map<string, any>(); rows.forEach(r => { if (r.id) id.set(r.id, r); if (r.name && !name.has(lc(r.name))) name.set(lc(r.name), r); }); return { id, name }; };
   const V = index(vendors), I = index(items);
   // The name a person sees wins over the hidden ID; a name that no longer exists (renamed vendor / item) is brought up to date from the ID.
-  const resolve = (x: ReturnType<typeof index>, id: string, name: string) => { const cur = x.id.get(id); return cur && lc(cur.name) === lc(name) ? cur : x.name.get(lc(name)) || cur; };
+  const resolve = (x: ReturnType<typeof index>, id: string, name: string) => { const cur = x.id.get(id); if (cur && lc(cur.name) === lc(name)) return cur;
+    const other = x.name.get(lc(name));
+    return other && !(cur && born.has(other)) ? other : cur; }; // a brand-new row that re-uses an old name does not take over the old history
   const keys = new Map<string, any>();
   for (const p of db.rows('prices')) {
     if (!p.vendorName && !p.itemName && !p.vendorId && !p.itemId) continue;
@@ -275,7 +350,19 @@ function repairHandTypedRows(host: Host, db: Db): string[] {
   // Stock corrections typed by hand (a copied row has the same Key: it is a new entry too)
   const seen = new Set<string>(), gone = new Set<string>();
   for (const r of db.rows('stock')) {
-    if (r.id && !seen.has(r.id)) { seen.add(r.id); if (!I.id.has(r.itemId)) gone.add(r.itemName || r.itemId); continue; }
+    if (r.id && !seen.has(r.id)) {
+      seen.add(r.id);
+      const cur = I.id.get(r.itemId);
+      if (!cur) { gone.add(r.itemName || r.itemId); continue; }
+      if (lc(cur.name) === lc(r.itemName)) continue;
+      const other = r.itemName && resolve(I, r.itemId, r.itemName);
+      if (other && other !== cur) { // another item was picked in this row
+        if (r.type === 'IN') { issues.push(`${at('stock', r)}: goods received cannot be moved to “${r.itemName}” here. Correct the receipt in the app instead (Receive goods → Correct).`); continue; }
+        r.itemId = other.id;
+      }
+      r.itemName = I.id.get(r.itemId).name; mark('stock', r);
+      continue;
+    }
     if (!r.itemName && !r.qty) continue;
     const i = I.name.get(lc(r.itemName));
     r.id = ''; r.itemId = '';
@@ -289,17 +376,20 @@ function repairHandTypedRows(host: Host, db: Db): string[] {
   for (const i of items) if (i.name && i.pack && !parsePack(i.pack, i.unit)) issues.push(`${at('items', i)}: Pack Size “${i.pack}” is not understood. Write it like “1 roll = 25 mtr”, “1 drum = 25 kg” or “1 sheet = 48 x 72 inch”; one side must be the item's unit (${i.unit}).`);
   gone.forEach(n => issues.push(`Items: “${n}” has stock entries but its row was deleted. Type the item again only if it is new; to hide an item set Active to No.`));
   for (const u of db.rows('users')) if (u.loginId && lc(u.role) !== 'admin' && !db.rows('roles').some(r => lc(r.role) === lc(u.role))) issues.push(`${at('users', u)}: role “${u.role}” is not in the Roles tab.`);
-  for (const k of ['vendors', 'items', 'prices', 'stock', 'roles'] as TableKey[]) for (const r of db.rows(k)) if (r.__bad) issues.push(`${at(k, r)}: ${r.__bad.join(' and ')} must be a number.`);
+  for (const k of ['vendors', 'items', 'prices', 'stock', 'roles', 'pos', 'poLines', 'receipts', 'payments'] as TableKey[]) for (const r of db.rows(k)) if (r.__bad) issues.push(`${at(k, r)}: ${r.__bad.join(' and ')} must be a number.`);
   // Text in a number column stays as typed until a person corrects it, so nothing they wrote is lost
-  (Object.keys(changed) as TableKey[]).forEach(k => { const ok = changed[k]!.filter(r => !r.__bad); if (ok.length) db.touchAll(k, ok); });
-  return issues;
+  let todo = false;
+  (Object.keys(changed) as TableKey[]).forEach(k => { const ok = changed[k]!.filter(r => !r.__bad); if (ok.length) { todo = true; if (write) db.touchAll(k, ok); } });
+  return { issues, todo };
 }
 export function tidy(host: Host) { for (const k of Object.keys(TABLES) as TableKey[]) host.dress(def(k).sheet, dressOf(k)); }
 /** Used by the menu inside the Sheet. */
-export function checkSheet(host: Host): string[] { const l = repairHandTypedRows(host, new Db(host)); host.bumpStamp(); return l; }
+export function checkSheet(host: Host): string[] { const l = repairHandTypedRows(host, new Db(host), true).issues; host.bumpStamp(); return l; }
 
-function bootstrap(host: Host, db: Db, user: User, all: boolean) {
-  const issues = repairHandTypedRows(host, db);
+/** `write` = completes rows typed by hand (needs the lock). Without it nothing is written; `todo` then says that a second pass with the lock is needed. */
+function bootstrap(host: Host, db: Db, user: User, all: boolean, write = true): any {
+  const stamp = host.stamp(); // before reading: a save that lands meanwhile is then noticed by the next check
+  const { issues, todo } = repairHandTypedRows(host, db, write);
   const s = settingsOf(db);
   const recent = Math.max(1, Number(s.RecentMonths) || 6);
   const cutoff = monthsAgo(host.now().slice(0, 10), recent);
@@ -325,7 +415,7 @@ function bootstrap(host: Host, db: Db, user: User, all: boolean) {
   const settledReceipt = (r: any) => r.accepted && (paid.get(r.id) || 0) >= r.payable - 0.01;
   const settledPO = (po: any) => {
     const ls = linesByPO.get(po.id) || [];
-    return po.status === 'Sent to Vendor' && ls.length > 0 && ls.every(l => (inQty.get(lineKey(po.id, l.itemId, l.brand)) || 0) >= l.qty - 1e-6)
+    return (po.status === 'Closed' || (po.status === 'Sent to Vendor' && ls.length > 0 && ls.every(l => (inQty.get(lineKey(po.id, l.itemId, l.brand)) || 0) >= l.qty - 1e-6)))
       && (receiptsByPO.get(po.id) || []).every(settledReceipt);
   };
   const poIn = new Set(pos.filter(p => all || p.date >= cutoff || !settledPO(p)).map(p => p.id));
@@ -336,6 +426,8 @@ function bootstrap(host: Host, db: Db, user: User, all: boolean) {
   stockOut.forEach(x => { const k = stockKey(x.itemId, x.brand); shown[k] = q6((shown[k] || 0) + signed(x)); });
   const stockBase: Record<string, number> = {};
   Object.keys(full).forEach(k => { stockBase[k] = q6(full[k] - (shown[k] || 0)); });
+  const sent = new Set(stockOut.map(x => x.id));
+  const fifoBase = olderBatches(db, stock.filter(x => !sent.has(x.id)));
 
   const data: Record<string, any[]> = {
     items: db.rows('items').filter(r => r.id).map(clean),
@@ -355,11 +447,12 @@ function bootstrap(host: Host, db: Db, user: User, all: boolean) {
     user,
     config: { settings: s, roles, approvers: approversOf(roles) },
     data,
-    stockBase,
+    stockBase, fifoBase,
     partial: !all && (poIn.size < pos.length || rcIn.size < receipts.length || stockOut.length < stock.length),
     cutoff,
-    stamp: host.stamp(),
+    stamp,
     server: SERVER_VERSION,
+    ...(todo && !write ? { todo: true } : {}),
     ...(user.permissions.indexOf('master.manage') >= 0 && issues.length ? { issues: issues.slice(0, 50) } : {}),
   };
 }
@@ -408,6 +501,13 @@ class View {
   }
 }
 
+/** Already paid on one bill. An amount that is not a number stops everything: counting it as 0 would allow paying twice. */
+function paidOn(db: Db, receiptId: string): number {
+  return db.rows('payments').filter(x => x.receiptId === receiptId).reduce((a, x) => {
+    if (x.__bad) throw new ApiError(`Payments row ${x.__row} in the Google Sheet: ${x.__bad.join(' and ')} must be a number. Correct it first.`);
+    return a + x.amount;
+  }, 0);
+}
 const same = (a: any, b: any, keys: string[]) => keys.every(k => a[k] === b[k]);
 const PENDING = (role: string) => 'Pending ' + role;
 const PO_FROZEN = ['vendorId', 'terms', 'expectedDate', 'advanceRequired', 'advanceAmount', 'route', 'date'];
@@ -430,6 +530,7 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
       const route = routeFor(approvers, value);
       const want = route.length ? PENDING(route[0]) : 'Approved';
       if (p.status !== want || p.route !== route.join(',') || p.step !== 0) bad('Approval route does not match the Roles tab (Approves POs above)');
+      if (p.advanceRequired && p.advanceAmount > value * (1 + Math.max(0, ...parseRates(settingsOf(db).TaxRates)) / 100) + 1) bad('The advance is more than the PO is worth', 'ERROR');
       if (!route.length && p.advanceStatus !== (p.advanceRequired ? 'Requested' : 'Not Required')) bad('Advance status is wrong');
     } else if (action === 'po.approve' || action === 'po.reject') {
       if (!cur || lc(cur.status) !== lc(PENDING(user.role))) bad(`This PO is not waiting for the ${user.role}`);
@@ -447,21 +548,32 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
       // Goods turned up for an approved PO: it counts as sent ("received directly"). Nothing else on the PO may change.
       if (!cur || cur.status !== 'Approved' || p.status !== 'Sent to Vendor' || p.sentVia !== 'Received directly') bad('Only an approved PO can be marked as received directly');
       PO_FROZEN.forEach(f => { if (cur[f] !== p[f]) bad('Only the sending details can change here'); });
-      if (cur.advanceStatus !== p.advanceStatus) bad('Advance status cannot change here');
+      // the goods came before the advance was paid: the bill is then paid in full, the advance is no longer due
+      if (p.advanceStatus !== (cur.advanceStatus === 'Requested' ? 'Not Required' : cur.advanceStatus)) bad('Advance status cannot change here');
+    } else if (action === 'po.close') {
+      if (!cur || (cur.status !== 'Sent to Vendor' && cur.status !== 'Approved') || p.status !== 'Closed') bad('Only an approved or sent PO can be closed');
+      if (p.advanceStatus !== (cur.advanceStatus === 'Requested' ? 'Not Required' : cur.advanceStatus)) bad('Advance status cannot change here');
+      PO_FROZEN.forEach(f => { if (cur[f] !== p[f]) bad('Only closing is possible here'); });
     } else if (action === 'advance.pay') {
       if (!cur || cur.advanceStatus !== 'Requested' || ['Advance Paid', 'Fully Paid'].indexOf(p.advanceStatus) < 0 || p.status !== cur.status) bad('No advance is pending for this PO');
       PO_FROZEN.forEach(f => { if (cur[f] !== p[f]) bad('Only the advance status can change here'); });
     }
   }
   if (action === 'po.save') {
+    // the lines of a PO that is already on its way through approval or with the vendor stay as they are
+    for (const o of ops) {
+      if (o.table !== 'poLines') continue;
+      const cur = db.find('poLines', o.t === 'delete' ? o.id as string : o.row.id);
+      for (const id of [cur && cur.poId, o.row && o.row.poId]) { const p = id && db.find('pos', id); if (p && p.status !== 'Draft' && p.status !== 'Rejected') bad('This PO can no longer be edited'); }
+    }
     for (const l of v.ups('poLines')) {
       if (l.id !== lineKey(l.poId, l.itemId, l.brand)) bad('Invalid PO line');
       const cur = db.find('poLines', l.id);
-      if (cur) { if (cur.price !== l.price || cur.itemId !== l.itemId || !sameBrand(cur.brand, l.brand)) bad('PO price cannot be changed. Ask the Admin to update the vendor price.'); continue; }
+      if (!(l.qty > 0)) bad('Quantity must be more than zero');
+      if (cur && cur.price === l.price && cur.itemId === l.itemId && sameBrand(cur.brand, l.brand)) continue; // keeps the price it was written with
       const po = v.get('pos', l.poId);
       const pr = po && db.find('prices', lineKey(po.vendorId, l.itemId, l.brand));
       if (!pr || pr.price !== l.price) bad('PO price must match the vendor price list');
-      if (!(l.qty > 0)) bad('Quantity must be more than zero');
     }
   }
 
@@ -470,6 +582,11 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
     const pays = v.ups('payments');
     if (!pays.length || !v.ups('pos').length) bad('Nothing to pay');
     if (pays.some(x => x.kind !== 'advance' || !(x.amount > 0) || !db.find('pos', x.poId))) bad('Only advance payments here');
+    for (const x of pays) {
+      const po = db.find('pos', x.poId);
+      if (db.rows('receipts').some(r => r.poId === po.id && r.type === 'Invoice')) bad('The goods have already arrived. Pay the invoice instead of the advance.', 'ERROR');
+      if (pays.filter(y => y.poId === po.id).reduce((a, y) => a + y.amount, 0) > po.advanceAmount + 0.01) bad(`The approved advance is Rs ${po.advanceAmount}`, 'ERROR');
+    }
   }
 
   // ---- goods receipt (stock in)
@@ -485,6 +602,7 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
     if (db.rows('receipts').some(x => lc(x.invoiceNo) === lc(r.invoiceNo) && x.vendorId === r.vendorId && x.type === 'Invoice')) bad('This invoice number is already booked for this vendor', 'ERROR');
     const ins = v.ups('stock');
     if (!ins.length) bad('Select the items received', 'ERROR');
+    const extra = user.permissions.indexOf('master.manage') >= 0 ? Infinity : Math.max(0, Number(settingsOf(db).ExtraReceivePercent ?? 5) || 0);
     let sub = 0, tax = 0;
     for (const s of ins) {
       const pl = v.get('poLines', lineKey(po.id, s.itemId, s.brand));
@@ -492,7 +610,7 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
       if (pl.price !== s.price) bad('Receipt price must equal the PO price');
       const it = db.find('items', s.itemId);
       if (s.taxRate !== itemTaxRate(it && it.tax, parseRates(settingsOf(db).TaxRates))) bad('Tax % comes from the Items tab and cannot be changed here', 'ERROR');
-      if (!(s.qty > 0) || s.qty > pl.qty - receivedQty(db, po.id, s.itemId, s.brand) + 1e-6) bad('Received quantity is more than the pending PO quantity', 'ERROR');
+      if (!(s.qty > 0) || receivedQty(db, po.id, s.itemId, s.brand) + s.qty > pl.qty * (1 + extra / 100) + 1e-6) bad(`${it ? it.name : 'Item'}: this is more than the pending PO quantity. Up to ${extra}% extra may be accepted; for more, the Admin has to receive it.`, 'ERROR');
       sub += s.qty * s.price; tax += (s.qty * s.price * s.taxRate) / 100;
     }
     const tol = Number(settingsOf(db).InvoiceTolerance || 1);
@@ -501,15 +619,44 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
       - db.rows('receipts').filter(x => x.poId === po.id).reduce((a, x) => a + x.advanceAdjusted, 0));
     const adj = Math.min(r.grandTotal, avail);
     if (Math.abs(r.advanceAdjusted - adj) > 0.01 || Math.abs(r.payable - (r.grandTotal - r.advanceAdjusted)) > 0.01) bad('Advance adjustment is wrong');
-    for (const l of v.ups('poLines')) { // quantity may change when the invoice does not match; nothing else may
-      const cur = db.find('poLines', l.id);
-      if (!cur || cur.poId !== po.id || !same(cur, l, ['price', 'itemId', 'brand', 'queryNote', 'queryStatus'])) bad('Only the PO quantity may change here');
+  }
+
+  // ---- goods sent back, or a receipt that was typed wrong: quantities go DOWN (0 = the whole receipt is cancelled)
+  if (action === 'receipt.correct') {
+    const rs = v.ups('receipts'), ss = v.ups('stock');
+    const r = rs[0], cur = r && db.find('receipts', r.id);
+    if (rs.length !== 1 || !cur || cur.type !== 'Invoice') bad('One receipt at a time');
+    if (cur.accepted && user.permissions.indexOf('master.manage') < 0) bad('Accounts has already accepted this bill. The Admin can correct it.', 'ERROR');
+    if (!r.note || r.note === cur.note) bad('Give a reason', 'ERROR');
+    if (!same(cur, r, ['poId', 'vendorId', 'invoiceNo', 'invoiceDate', 'receivedDate', 'dueDate', 'invoiceFile'])) bad('Only quantities can be corrected here');
+    if (!ss.length) bad('Nothing was changed', 'ERROR');
+    const bal = balances(db);
+    for (const s of ss) {
+      const c = db.find('stock', s.id);
+      if (!c || c.type !== 'IN' || c.receiptId !== r.id || !same(c, s, ['type', 'receiptId', 'itemId', 'brand', 'price', 'taxRate', 'date'])) bad('Invalid stock row');
+      if (!(s.qty >= 0) || s.qty >= c.qty) bad('A receipt can only be made smaller. If more arrived, receive it as a new delivery.', 'ERROR');
+      const k = stockKey(s.itemId, s.brand), item = db.find('items', s.itemId);
+      if (c.qty - s.qty > (bal[k] || 0) + 1e-6) bad(`Only ${bal[k] || 0} ${item ? item.unit + ' of ' + item.name : ''} still in stock. The rest was already issued.`, 'ERROR');
     }
+    const rows = db.rows('stock').filter(x => x.receiptId === r.id && x.type === 'IN').map(x => v.get('stock', x.id));
+    const empty = rows.every(x => !x.qty);
+    const other = empty ? 0 : cur.other || 0;
+    const sub = r2(rows.reduce((a, x) => a + x.qty * x.price, 0)), tax = r2(rows.reduce((a, x) => a + (x.qty * x.price * x.taxRate) / 100, 0)), grand = r2(sub + tax + other);
+    const near = (a: number, b: number) => Math.abs(a - b) <= 0.02;
+    const adj = Math.min(cur.advanceAdjusted, grand);
+    if (r.type !== (empty ? 'Cancelled' : 'Invoice') || r.accepted !== (empty ? true : cur.accepted) || !near(r.subtotal, sub) || !near(r.taxTotal, tax) || !near(r.other || 0, other) || !near(r.grandTotal, grand) || !near(r.advanceAdjusted, adj) || !near(r.payable, grand - adj)) bad('Totals are wrong', 'ERROR');
+    if (paidOn(db, r.id) > r.payable + 0.01) bad('This bill is already paid. Settle the money with the vendor and take the goods out under Stock → Issue (“Returned to vendor”).', 'ERROR');
   }
   if (action === 'invoice.accept') {
     for (const r of v.ups('receipts')) {
       const cur = db.find('receipts', r.id);
-      if (!cur || cur.accepted || !r.accepted || !same(cur, r, ['grandTotal', 'payable', 'poId', 'vendorId', 'invoiceNo', 'type'])) bad('Invoice cannot be accepted');
+      if (!cur || cur.accepted || !r.accepted || !same(cur, r, ['poId', 'vendorId', 'invoiceNo', 'type', 'subtotal', 'taxTotal'])) bad('Invoice cannot be accepted');
+      // the vendor's bill may carry freight, loading or rounding on top of the goods
+      const grand = r2(cur.subtotal + cur.taxTotal + (r.other || 0));
+      // advance that is still held pays the whole bill first, freight included
+      const held = db.rows('payments').filter(x => x.kind === 'advance' && x.poId === cur.poId).reduce((a, x) => a + x.amount, 0) - db.rows('receipts').filter(x => x.poId === cur.poId && x.id !== cur.id).reduce((a, x) => a + x.advanceAdjusted, 0);
+      const adj = r2(Math.max(0, Math.min(held, grand)));
+      if (!(grand > 0) || Math.abs(r.grandTotal - grand) > 0.02 || Math.abs(r.advanceAdjusted - adj) > 0.02 || Math.abs(r.payable - (grand - adj)) > 0.02) bad('Bill total does not add up', 'ERROR');
     }
   }
   if (action === 'opening.add') {
@@ -525,7 +672,7 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
       const r = db.find('receipts', pay.receiptId);
       if (pay.kind !== 'invoice' || !r || !r.accepted) bad('Accept the invoice before paying');
       if (!(pay.amount > 0)) bad('Amount must be positive', 'ERROR');
-      const paid = db.rows('payments').filter(x => x.receiptId === r.id).reduce((a, x) => a + x.amount, 0);
+      const paid = paidOn(db, r.id) + v.ups('payments').filter(x => x !== pay && x.receiptId === r.id).reduce((a, x) => a + x.amount, 0);
       if (paid + pay.amount > r.payable + 0.01) bad('Payment is more than the balance payable', 'ERROR');
     }
   }
@@ -535,6 +682,19 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
     for (const l of v.ups('poLines')) {
       const cur = db.find('poLines', l.id);
       if (!cur || !same(cur, l, ['qty', 'price', 'itemId', 'brand', 'poId']) || l.queryStatus !== 'Open' || !l.queryNote) bad('Invalid price query', 'ERROR');
+    }
+  }
+
+  // ---- goods that come back to the store
+  if (action === 'stock.return') {
+    const bal: Record<string, number> = {};
+    db.rows('stock').forEach(x => { if (x.type === 'OUT' || (x.type === 'ADJUST' && x.toDept && x.qty > 0)) { const k = stockKey(x.itemId, x.brand); bal[k] = q6((bal[k] || 0) + (x.type === 'OUT' ? x.qty : -x.qty)); } });
+    for (const s of v.ups('stock')) {
+      const item = db.find('items', s.itemId), k = stockKey(s.itemId, s.brand);
+      if (!item || s.type !== 'ADJUST' || !(s.qty > 0) || !s.toDept || !s.note || !s.date) bad('Enter what came back and from where', 'ERROR');
+      if (s.price) bad('Stock prices are picked automatically (FIFO); only the quantity can be entered', 'ERROR');
+      if (s.qty > (bal[k] || 0) + 1e-6) bad(`Only ${Math.max(0, bal[k] || 0)} ${item.unit} of ${item.name} is out. More cannot come back.`, 'ERROR');
+      bal[k] = q6((bal[k] || 0) - s.qty);
     }
   }
 
@@ -558,6 +718,10 @@ function guards(action: string, user: User, ops: Op[], db: Db) {
 
   // ---- master data
   if (action === 'master.manage') {
+    for (const i of v.ups('items')) { // 40 “mtr” must not become 40 “kg”
+      const cur = db.find('items', i.id);
+      if (cur && lc(cur.unit) !== lc(i.unit) && db.rows('stock').some(x => x.itemId === i.id)) bad(`${cur.name} already has stock in ${cur.unit}, so its unit cannot change. Make a new item with the new unit and set this one to not active.`, 'ERROR');
+    }
     for (const l of v.ups('poLines')) { // the Admin may only close a price query
       const cur = db.find('poLines', l.id);
       if (!cur || !same(cur, l, ['qty', 'price', 'itemId', 'brand', 'poId', 'queryNote', 'queryBy']) || l.queryStatus !== 'Resolved') bad('Only the price query can be closed here');
@@ -595,14 +759,19 @@ function nextNo(db: Db, table: TableKey, key: string, prefix: string): string {
   return prefix + String(used + 1).padStart(4, '0');
 }
 
-function commit(host: Host, db: Db, user: User, name: string, rawOps: any[], note: string) {
+function commit(host: Host, db: Db, user: User, name: string, rawOps: any[], note: string, rid = '') {
+  // The same request sent again (the answer got lost on a weak connection): give the first answer again, book nothing twice
+  const seen = rid ? host.cacheGet('rid:' + user.loginId + ':' + rid) : null;
+  if (seen) { const r = JSON.parse(seen); return { applied: r.applied || [], deleted: r.deleted || [], stamp: host.stamp(), again: true, ...(r.applied ? {} : { reload: true }) }; }
   const spec = ACTIONS[name];
   if (!spec) throw new ApiError('Unknown action ' + name);
   need(user, name);
   if (!Array.isArray(rawOps) || rawOps.length > 300) throw new ApiError('Too many changes in one request');
   const ops: Op[] = rawOps.map((o: any) => {
     if (!(o.table in TABLES) || TABLES[o.table as TableKey].kind !== 'data') throw new ApiError('Unknown table ' + o.table);
-    return { t: o.t, table: o.table, id: o.id, row: o.row ? sanitize(o.table, o.row) : undefined };
+    const cur = o.t === 'upsert' && o.row ? db.find(o.table, String(o.row[def(o.table).id] || '')) : undefined;
+    // An existing row: the app sends only what was changed. Everything else is taken from the Sheet, so a cell edited there by hand is kept.
+    return { t: o.t, table: o.table, id: o.id, row: o.row ? sanitize(o.table, cur ? { ...clean(cur), _v: undefined, ...o.row } : o.row) : undefined };
   });
   for (const o of ops) {
     if (spec.tables.indexOf(o.table) < 0) throw new ApiError(`${name} may not change ${o.table}`, 'FORBIDDEN');
@@ -625,6 +794,7 @@ function commit(host: Host, db: Db, user: User, name: string, rawOps: any[], not
   const v = new View(db, ops);
   const applied: { table: TableKey; row: any }[] = [];
   const deleted: { table: TableKey; id: string }[] = [];
+  db.atomic(() => {
   for (const table of APPLY_ORDER) {
     const bulk = ops.length > 5 && (table === 'stock' || table === 'items'); // nothing numbers these rows one by one
     const queue: any[] = [];
@@ -649,27 +819,27 @@ function commit(host: Host, db: Db, user: User, name: string, rawOps: any[], not
     }
     if (queue.length) db.putAll(table, queue);
   }
-  for (const o of ops) {
-    if (o.t !== 'delete') continue;
-    const rows = db.rows(o.table);
-    const i = rows.findIndex(r => r.id === o.id);
-    if (i >= 0) {
-      host.remove(def(o.table).sheet, rows[i].__row);
-      const gone = rows[i].__row;
-      rows.splice(i, 1);
-      rows.forEach(r => { if (r.__row > gone) r.__row -= 1; });
-    }
+  for (let i = 0; i < ops.length; i++) {
+    const o = ops[i];
+    if (o.t !== 'delete' || ops.some((x, j) => j > i && x.t === 'upsert' && x.table === o.table && x.row[def(o.table).id] === o.id)) continue; // removed and put back in one save = changed
+    db.del(o.table, o.id as string);
     deleted.push({ table: o.table, id: o.id as string });
   }
+  });
   const poRef = ops.map(o => (o.row ? (o.table === 'pos' ? o.row.id : o.row.poId) : '')).filter(Boolean)[0] || '';
   const detail = ops.map(o => `${o.t} ${o.table}:${o.t === 'upsert' ? o.row[def(o.table).id] : o.id}`).join('; ').slice(0, 1500);
-  db.append('log', { id: host.uuid(), time: now, user: user.name, role: user.role, action: name, event: String(note || '').slice(0, 300), ref: poRef, detail });
+  // From here on the save is done. Neither the memory for repeated requests nor the Log may turn it into an error.
+  try {
+    if (rid) { const full = JSON.stringify({ applied, deleted }); host.cachePut('rid:' + user.loginId + ':' + rid, full.length < 90000 ? full : '{}', SESSION_TTL); }
+    db.append('log', { id: host.uuid(), time: now, user: user.name, role: user.role, action: name, event: String(note || '').slice(0, 300), ref: poRef, detail });
+  } catch { /* saved all the same */ }
   host.bumpStamp();
   return { applied, deleted, stamp: host.stamp() };
 }
 
-function history(db: Db, ref: string) {
-  return { entries: db.rows('log').filter(r => r.ref === ref && r.event).map(r => ({ id: r.id, time: r.time, by: r.user, text: r.event })) };
+function history(host: Host, ref: string) {
+  const d = def('log');
+  return { entries: host.findRows(d.sheet, 'PO Key', ref).map(r => fromSheet(d, r)).filter(r => r.ref === ref && r.event).map(r => ({ id: r.id, time: r.time, by: r.user, text: r.event })) };
 }
 
 // ---------------------------------------------------------------- files
@@ -712,11 +882,13 @@ function usersSave(host: Host, db: Db, req: any) {
   if (u.password) host.cacheRemove('fail:' + lc(id)); // a new password also unlocks the login
 }
 
-function changePassword(db: Db, user: User, req: any) {
+function changePassword(host: Host, db: Db, user: User, req: any) {
   const u = db.rows('users').find(r => r.loginId === user.loginId)!;
   if (hashPw(u.loginId, String(req.oldPassword)) !== u.password && u.password !== String(req.oldPassword)) throw new ApiError('Current password is wrong');
   if (String(req.newPassword || '').length < 6) throw new ApiError('New password must be at least 6 characters');
-  db.put('users', { ...u, password: hashPw(u.loginId, String(req.newPassword)) });
+  const next = { ...u, password: hashPw(u.loginId, String(req.newPassword)) };
+  db.put('users', next);
+  host.cachePut('sess:' + req.token, sessionOf(next), SESSION_TTL); // this device stays signed in
 }
 
 // ---------------------------------------------------------------- entry points
@@ -730,12 +902,22 @@ export function handle(host: Host, req: any): any {
       case 'login': return { ok: true, ...host.withLock(() => login(host, fresh(), req)) };
       case 'logout': host.cacheRemove('sess:' + req.token); return { ok: true };
       case 'stamp': { const who = host.cacheGet('sess:' + req.token); if (!who) throw new ApiError('Session expired. Please log in again.', 'AUTH'); host.cachePut('sess:' + req.token, who, SESSION_TTL); return { ok: true, stamp: host.stamp() }; }
-      case 'bootstrap': return { ok: true, ...host.withLock(() => { const d = fresh(); return bootstrap(host, d, authenticate(host, d, req.token), !!req.all); }) };
-      case 'commit': return { ok: true, ...host.withLock(() => { const d = fresh(); return commit(host, d, authenticate(host, d, req.token), String(req.name), req.ops, req.note); }) };
-      case 'history': { const d = fresh(); authenticate(host, d, req.token); return { ok: true, ...history(d, String(req.ref)) }; }
+      case 'bootstrap': {
+        // Reading does not hold up the people who are saving. Only when somebody typed new rows into the Sheet is the lock needed, to complete them.
+        const d = fresh(), b = bootstrap(host, d, authenticate(host, d, req.token), !!req.all, false);
+        if (!b.todo) return { ok: true, ...b };
+        return { ok: true, ...host.withLock(() => { const d2 = fresh(); return bootstrap(host, d2, authenticate(host, d2, req.token), !!req.all); }) };
+      }
+      case 'commit': return { ok: true, ...host.withLock(() => { const d = fresh(); return commit(host, d, authenticate(host, d, req.token), String(req.name), req.ops, req.note, String(req.rid || '').slice(0, 60)); }) };
+      case 'history': { const d = fresh(); authenticate(host, d, req.token); return { ok: true, ...history(host, String(req.ref)) }; }
       case 'upload': return { ok: true, ...host.withLock(() => { const d = fresh(); return upload(host, d, authenticate(host, d, req.token), req); }) };
-      case 'file': { authenticate(host, fresh(), req.token); return { ok: true, ...host.readFile(String(req.fileId)) }; }
-      case 'changePassword': return host.withLock(() => { const d = fresh(); changePassword(d, authenticate(host, d, req.token), req); return { ok: true }; });
+      case 'file': {
+        const d = fresh(), id = String(req.fileId || '');
+        authenticate(host, d, req.token);
+        // only files that belong to this system, never anything else in the owner's Drive
+        if (!id || !(d.rows('receipts').some(r => r.invoiceFile === id) || d.rows('payments').some(r => r.screenshot === id) || d.rows('pos').some(r => r.poFile === id))) throw new ApiError('This file is not part of the system', 'FORBIDDEN');
+        return { ok: true, ...host.readFile(String(req.fileId)) }; }
+      case 'changePassword': return host.withLock(() => { const d = fresh(); changePassword(host, d, authenticate(host, d, req.token), req); return { ok: true }; });
       case 'users.list': { const d = fresh(); const u = authenticate(host, d, req.token); need(u, 'users.manage'); return { ok: true, ...usersList(d) }; }
       case 'users.save': return host.withLock(() => {
         const d = fresh();

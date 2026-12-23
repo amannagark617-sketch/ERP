@@ -1,3 +1,4 @@
+import type { FifoBase } from './shared/fifo';
 export type Role = string;
 
 /** Fields the server maintains on every stored row. */
@@ -31,7 +32,7 @@ export interface Vendor extends Sys {
   items: VendorItem[];
 }
 
-/** 'Draft' | 'Pending <Role>' | 'Rejected' | 'Approved' | 'Sent to Vendor' */
+/** 'Draft' | 'Pending <Role>' | 'Rejected' | 'Approved' | 'Sent to Vendor' | 'Closed' (the rest will not come) */
 export type PoStatus = string;
 export type AdvanceStatus = 'Not Required' | 'Requested' | 'Advance Paid' | 'Fully Paid';
 
@@ -64,7 +65,7 @@ export interface Receipt extends Sys {
   id: string;
   grnNo: string;
   /** 'Invoice' = goods received against a PO. 'Opening' = an old pending balance entered by Accounts. */
-  type: 'Invoice' | 'Opening';
+  type: 'Invoice' | 'Opening' | 'Cancelled';
   poId: string;
   vendorId: string;
   invoiceNo: string;
@@ -73,11 +74,15 @@ export interface Receipt extends Sys {
   lines: ReceiptLine[];
   subtotal: number;
   taxTotal: number;
+  /** freight, loading, rounding on the vendor's bill (entered by Accounts) */
+  other?: number;
   grandTotal: number;
   advanceAdjusted: number;
   payable: number;
   dueDate: string;
   accepted: boolean;
+  /** why it was corrected */
+  note?: string;
   acceptedDate?: string;
   invoiceFile?: string;
   createdBy: string;
@@ -117,8 +122,10 @@ export interface AppState {
   receipts: Receipt[];
   payments: Payment[];
   stock: StockMove[];
-  /** stock balance contributed by older records that are not loaded (see "Load full history") */
+  /** stock balance contributed by older records that are not loaded (see "Show older") */
   stockBase: Record<string, number>;
+  /** the batches (with cost) those older records left behind */
+  fifoBase?: Record<string, FifoBase>;
 }
 
 export interface User {

@@ -1,5 +1,6 @@
 import { AppState, Item } from './types';
 import { parsePack } from './shared/pack';
+import { parseBarcodes } from './scan';
 import { round2 } from './utils';
 
 /** One line of a pasted / uploaded stock list. undefined = the list does not have that column (so it is left alone). */
@@ -68,7 +69,8 @@ export function planImport(s: AppState, text: string): ImportPlan {
 
   const byName = new Map(s.items.map(i => [key(i.name), i])), byCode = new Map(s.items.filter(i => i.code).map(i => [key(i.code), i]));
   const moved = new Set([...s.stock.map(m => m.itemId), ...s.receipts.flatMap(r => r.lines.map(l => l.itemId)), ...Object.keys(s.stockBase).map(k => k.slice(0, k.indexOf('|')))]);
-  const names = new Map<string, number>(), codes = new Map<string, number>();
+  const names = new Map<string, number>(), codes = new Map<string, number>(), brands = new Set<string>();
+  const bars = new Map<string, string>(s.items.filter(i => i.active).flatMap(i => parseBarcodes(i.barcode).map(b => [b.code, key(i.name)] as [string, string])));
   for (let n = h + 1; n < grid.length; n++) {
     const line = n + 1, cells = grid[n];
     if (cells.every(c => !c.trim())) continue;
@@ -86,12 +88,28 @@ export function planImport(s: AppState, text: string): ImportPlan {
     });
     if (!row.name) { plan.problems.push({ line, text: 'No item name – skipped' }); continue; }
     if (bad) { plan.problems.push({ line, text: `${row.name}: ${bad} – skipped` }); continue; }
+    if (names.has(key(row.name)) && row.brand && !brands.has(key(row.name) + '|' + key(row.brand))) { // the same item in a second brand: only its stock counts
+      brands.add(key(row.name) + '|' + key(row.brand));
+      const it = byName.get(key(row.name));
+      if (!row.qty) continue;
+      if (it && moved.has(it.id)) plan.problems.push({ line, text: `${row.name}: already has stock entries, so its quantity is not touched. Use Stock → Count instead.` });
+      else plan.opening.push({ row, item: it });
+      continue;
+    }
     if (names.has(key(row.name))) { plan.problems.push({ line, text: `${row.name}: same name as line ${names.get(key(row.name))} – skipped` }); continue; }
     if (row.code && codes.has(key(row.code))) { plan.problems.push({ line, text: `${row.name}: item code ${row.code} is already used on line ${codes.get(key(row.code))} – skipped` }); continue; }
     const named = byName.get(key(row.name)), coded = row.code ? byCode.get(key(row.code)) : undefined;
     if (named && coded && named !== coded) { plan.problems.push({ line, text: `${row.name}: item code ${row.code} belongs to “${coded.name}” – skipped` }); continue; }
     const unit = row.unit ?? (coded ?? named)?.unit ?? 'pcs';
     if (row.pack && !parsePack(row.pack, unit)) { plan.problems.push({ line, text: `${row.name}: pack size “${row.pack}” is not understood and was left out. Write it like “1 roll = 25 ${unit}”.` }); delete row.pack; }
+    const dup = parseBarcodes(row.barcode).find(b => bars.has(b.code) && bars.get(b.code) !== key((coded ?? named)?.name ?? row.name));
+    if (dup) { plan.problems.push({ line, text: `${row.name}: barcode ${dup.code} is already used for another item and was left out` }); delete row.barcode; }
+    parseBarcodes(row.barcode).forEach(b => bars.set(b.code, key((coded ?? named)?.name ?? row.name)));
+    if (coded ?? named) { // a unit cannot change once there is stock in it
+      const it = (coded ?? named)!;
+      if (row.unit && row.unit.toLowerCase() !== it.unit.toLowerCase() && moved.has(it.id)) { plan.problems.push({ line, text: `${row.name}: has stock in ${it.unit}, so its unit stays ${it.unit}` }); delete row.unit; }
+    }
+    brands.add(key(row.name) + '|' + key(row.brand));
     names.set(key(row.name), line); if (row.code) codes.set(key(row.code), line);
     const item = coded ?? named;
     if (!item) plan.add.push(row);

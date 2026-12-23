@@ -10,7 +10,7 @@ with a three-way match and a per-PO payment tracker (see the *Purchase-to-Invent
 | Screens (this React app) | this repo → deployed from Google AI Studio (or any web host) |
 | **All data and logins** | **one Google Spreadsheet** (12 tabs, below) |
 | Uploaded files – payment screenshots, invoice copies | Google Drive folder "Little Nap ERP Files" |
-| Monthly backup of the whole spreadsheet | Google Drive folder "Little Nap ERP Backups" |
+| Nightly backup of the whole spreadsheet | Google Drive folder "Little Nap ERP Backups" |
 | The bridge between app and Google | a Google Apps Script web app (`apps-script/Code.gs`) |
 
 The app starts **empty** – no sample data.
@@ -59,11 +59,11 @@ You need: a Google account that will own the data (use a company account, not a 
 1. In this repo open **`apps-script/Code.gs`** → **Raw** → select all → copy.
 2. In the Apps Script editor delete the default code, paste, **Save** (💾).
 
-### Step 3 – Run `setup` and `installBackup`
+### Step 3 – Run `setup`
 1. Choose **`setup`** in the function dropdown → **Run**. Approve the permissions
    (**Review permissions → your account → "Google hasn't verified this app" → Advanced → Go to … (unsafe) → Allow**). It's your own script.
 2. The Sheet now has the 12 coloured tabs. A message shows the Sheet link.
-3. Choose **`installBackup`** → **Run**. This makes a copy of the whole spreadsheet on the 1st of every month (last 12 kept) in your Drive.
+3. That is all: `setup` also switches on a copy of the whole spreadsheet **every night** in your Drive (last 30 days, plus one for each of the last 12 months).
 
 ### Step 4 – Set the admin password (in the Users tab)
 1. Open the **Users** tab. There is one row: Login ID **`admin`**, Password **empty**. (There is no default password.)
@@ -105,6 +105,16 @@ Never run that function once real data is in.
 2. Stock already in the factory? **Items & Prices → Import from Excel** (names, units, levels, opening quantity and price in one go), or Stock → Count. Bills from before the app? **Accounts → Add an old pending balance**.
 3. Log in as Purchase → **New PO**. The flow is live.
 
+### When something goes wrong in daily work
+| Situation | What to do |
+|---|---|
+| Goods sent back, or a wrong quantity received | Receive goods → **Correct** (stock and the bill change together; after Accounts accepted it, only the Admin) |
+| The rest of a PO will never come | Open the PO → **Close PO** |
+| Material comes back from production | Stock → Issue → **Material came back** |
+| Bill has freight or a discount | Accounts → **Accept** → type the total printed on the bill |
+| Vendor sent more than ordered | Up to 5% is allowed (Settings → `ExtraReceivePercent`); more only by the Admin |
+| “NOT saved” message | Nothing is lost: press the button again when the internet is back. It is never booked twice |
+
 ### Updating an existing install to a newer version
 (If your sheet still has the old `CA` and `HO` roles, `setup` merges them into `Admin` once: real CA/HO users become Admin, `Pending CA` POs become `Pending Admin`, and the demo.ca / demo.ho logins are removed.)
 
@@ -113,7 +123,7 @@ Paste the new `Code.gs` over the old one, run **`setup`** (it only *adds* what i
 ### Already ran the earlier version (two spreadsheets)?
 Nothing real is lost – just start clean. Easiest (keeps your Web app URL):
 1. Open the main spreadsheet and **delete every tab** except one empty tab. Delete the second "Access" spreadsheet from Drive.
-2. Extensions → Apps Script: replace the whole code with the new `Code.gs`, Save, run **`setup`** (approve the new permissions) and **`installBackup`**.
+2. Extensions → Apps Script: replace the whole code with the new `Code.gs`, Save, run **`setup`** (approve the new permissions).
 3. **Deploy → Manage deployments → ✏️ → Version: New version → Deploy** (same URL). Then Step 4 above.
 
 ---
@@ -138,7 +148,7 @@ Nothing real is lost – just start clean. Easiest (keeps your Web app URL):
 | **Add a person** | Users & Access (or a row in the `Users` tab) |
 | **Change who approves, or the Rs 10 Lac limit** | `Roles` tab → column *Approves POs above Rs* (Factory Head `0`, Admin `1000000`; blank = not an approver) |
 | **Give a role a new power** | `Roles` tab → put **Yes** in that role's column |
-| **See old settled POs** | Top bar → **Load full history** |
+| **See old settled POs** | **Show older**, under the PO list and the reports |
 
 ---
 
@@ -176,14 +186,14 @@ Emailing/WhatsApp-ing the PDF is still a manual attach (a browser can't attach f
   | 2 POs / working day | ~2,900 | ~1 MB | ~0.2 s |
   | 8 POs / working day (very busy) | ~11,700 | ~4 MB | ~0.5 s |
 
-  The Sheet itself stays well inside Google's 10-million-cell limit (≈ 3 M cells at the busy volume). "Load full history" gets heavy beyond ~10,000 POs – it is an occasional lookup, the Sheet remains the full record.
-- **Backups:** `installBackup` copies the spreadsheet monthly (last 12 kept). You can also run `backupNow` any time. Google Sheets' own *File → Version history* works too.
+  The Sheet itself stays well inside Google's 10-million-cell limit (≈ 3 M cells at the busy volume). "Show older" gets heavy beyond ~10,000 POs – it is an occasional lookup, the Sheet remains the full record.
+- **Backups:** `setup` copies the spreadsheet every night (last 30 days, plus one a month for 12 months) and once before every update. Sheet menu → *Back up now* does it any time. Google Sheets' own *File → Version history* works too.
 - **Ownership:** the script runs as the account that deployed it. Use a company-owned Google account; if that person leaves, transfer ownership of the Sheet *and* re-deploy the script from the new owner before the old account is removed.
 - **Don'ts:** don't delete or rename header cells; don't sort or filter the grey tabs in place (use a copy or a filter *view*); keep the Sheet's owner account alive.
 - If Google changes something, only `apps-script/host.gs` needs touching – the business rules are separate.
 
 ## Receiving goods (partial deliveries)
-Inventory opens **Goods Receipt** – the *receiving desk*: waiting POs are cards (delayed ones first) with their items listed as chips. **Check items** opens the PO's items as a checklist right there, no extra page:
+Inventory opens **Receive goods** – the *receiving desk*: waiting POs are cards (delayed ones first) with their items listed as chips. **Receive** opens the PO's items as a checklist right there, no extra page:
 - Tick an item = received in full. **Everything arrived in full** ticks the whole PO. For a short delivery use the − / + stepper or type the quantity.
 - Each line shows Ordered / Already in / Pending / **Short** (with ₹) and **In stock → after**.
 - The only thing to type is the vendor's invoice / challan number; one big **Add to inventory** button saves it.
@@ -217,7 +227,7 @@ Open the app's link in Chrome → **Install app** (iPhone: Safari → Share → 
 ## Scanner
 Scanning only says **which item** it is and counts quantity. Prices are never scanned or typed (FIFO / PO price as always).
 - **What can scan:** a USB or Bluetooth barcode scanner (plug in, click the scan box, scan), or the phone / laptop **camera** (*Scan with camera*; the app must be opened on its https:// address and the camera allowed).
-- **Goods in:** Goods Receipt → *Check items* → scan each piece. Every scan adds 1 to that PO line, never more than what is pending. An item that is not on the PO is refused with a low beep.
+- **Goods in:** Receive goods → *Receive* → scan each piece. Every scan adds 1 to that PO line, never more than what is pending. An item that is not on the PO is refused with a low beep.
 - **Goods out:** Stock → *Issue* → scan everything that leaves, correct quantities if needed, choose the department, **Issue**. All lines are saved together or not at all.
 - **Labels:** Stock → *Labels* makes a PDF of QR stickers (A4 sheets, 24 labels of 70 × 37 mm, print at 100%). The label carries the item and brand, not the price.
 - **Barcodes already on the product:** the Admin adds them once under Items & Prices → Edit → *Edit item details* → *Barcodes* (or in the `Items` tab column **Barcodes**). Several: separate with commas. Only for one brand: `8901234567890=Kurlon`.
@@ -250,7 +260,7 @@ Every date – in the app, the PO PDF and the Google Sheet – is **DD-MMM-YYYY*
   - **Stock added by an adjustment** (opening stock / count correction, Admin only): priced automatically at the **latest purchase price**, else the cheapest **price-list** price; if neither exists it is flagged *no cost* (never invented).
 - Each brand of an item has its own queue.
 - Stock screen: **FIFO value (₹)** per item/brand, **FIFO batches** (what is left in each batch), and the **FIFO cost** of every issue.
-- It is calculated from the Stock/Receipts data (nothing extra to maintain). If only recent history is loaded, older stock counts as one batch with unknown cost until you press *Load full history*.
+- It is calculated from the Stock/Receipts data (nothing extra to maintain). If only recent history is loaded, the left-over batches of older stock keep their own date and price.
 - The server refuses any stock price or tax % sent by someone who is not the Admin.
 
 ## What each role sees

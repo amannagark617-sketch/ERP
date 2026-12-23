@@ -1,4 +1,10 @@
+import { Camera } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { useStore } from './store';
+import { resolveScan } from './scan';
+import { findItems } from './ui';
+import { num } from './utils';
+import { stockOnHand } from './domain';
 
 export type ScanResult = { ok: boolean; text: string };
 /** With the camera a code counts again only after it has been out of view this long, so one piece is never counted twice. */
@@ -21,7 +27,12 @@ function beep(ok: boolean) {
  *  - the phone or laptop camera,
  *  - typing the code by hand.
  */
-export default function Scanner({ onCode, hint, compact }: { onCode: (code: string) => ScanResult; hint?: string; compact?: boolean }) {
+export default function Scanner({ onCode, hint, compact, onPick, inStock }: {
+  onCode: (code: string) => ScanResult; hint?: string; compact?: boolean;
+  /** also find items by name in the same box */ onPick?: (itemId: string) => void; inStock?: boolean;
+}) {
+  const s = useStore();
+  const [open, setOpen] = useState(false), [hi, setHi] = useState(0);
   const [text, setText] = useState('');
   const [cam, setCam] = useState(false);
   const [error, setError] = useState('');
@@ -65,13 +76,25 @@ export default function Scanner({ onCode, hint, compact }: { onCode: (code: stri
     return () => { stopped = true; controls?.stop(); };
   }, [cam]);
 
+  const list = onPick && open && text.trim() && !resolveScan(s, text).length ? findItems(s, text, inStock) : [];
+  const pick = (i: number) => { onPick!(list[i].id); setText(''); setLast(undefined); setOpen(false); };
+  const label = onPick ? 'Type a name, or scan' : 'Scan or type a code';
   return (
     <div className="scanner">
       <div className="row">
-        <input ref={input} className="scan-input" value={text} placeholder="Scan or type a code" aria-label="Scan or type a code" autoComplete="off"
-          onChange={e => setText(e.target.value)}
-          onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); const t = text.trim(); setText(''); if (t) take(t); } }} />
-        <button type="button" className={'btn' + (cam ? '' : ' primary')} onClick={() => { setError(''); setCam(!cam); }}>{cam ? 'Stop camera' : '📷 Scan with camera'}</button>
+        <div className="pick scan-pick">
+          <input ref={input} className="scan-input" value={text} placeholder={label} aria-label={label} autoComplete="off" onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)}
+            onChange={e => { setText(e.target.value); setOpen(true); setHi(0); }}
+            onKeyDown={e => {
+              if (e.key === 'ArrowDown' && list.length) { e.preventDefault(); setHi(Math.min(hi + 1, list.length - 1)); } else if (e.key === 'ArrowUp' && list.length) { e.preventDefault(); setHi(Math.max(hi - 1, 0)); }
+              else if (e.key === 'Enter') { e.preventDefault(); if (list[hi]) { pick(hi); return; } const t = text.trim(); setText(''); if (t) take(t); }
+            }} />
+          {list.length > 0 && <ul role="listbox">{list.map((i, k) => (
+            <li key={i.id} role="option" aria-selected={k === hi} className={k === hi ? 'hi' : ''} onMouseEnter={() => setHi(k)} onMouseDown={e => { e.preventDefault(); pick(k); }}>
+              <span>{i.name}<small>{[i.code, i.category].filter(Boolean).join(' · ')}</small></span><span className="nw">{num(stockOnHand(s, i.id))} {i.unit}</span></li>
+          ))}</ul>}
+        </div>
+        <button type="button" className={'btn' + (cam ? '' : ' primary')} onClick={() => { setError(''); setCam(!cam); }}>{cam ? 'Stop camera' : <><Camera size={19} />Camera</>}</button>
       </div>
       {cam && <video ref={video} className="scan-video" muted playsInline />}
       {error && <p className="bad" role="alert">{error}</p>}

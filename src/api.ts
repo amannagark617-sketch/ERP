@@ -1,4 +1,5 @@
 import { Op } from './model';
+import type { FifoBase } from './shared/fifo';
 import { User, Approver, RoleInfo, HistoryEntry } from './types';
 import { SERVER_URL } from './serverUrl';
 
@@ -11,7 +12,8 @@ export interface Boot {
   config: { settings: Record<string, string>; roles: any[]; approvers: Approver[] };
   data: Record<string, any[]>;
   stockBase: Record<string, number>;
-  /** true when older settled records were left out (see "Load full history") */
+  fifoBase?: Record<string, FifoBase>;
+  /** true when older settled records were left out (see "Show older") */
   partial: boolean;
   cutoff: string;
   stamp: string;
@@ -20,7 +22,7 @@ export interface Boot {
   /** version of the pasted Code.gs; missing on old scripts */
   server?: number;
 }
-export interface Applied { applied: { table: string; row: any }[]; deleted: { table: string; id: string }[]; stamp: string }
+export interface Applied { applied: { table: string; row: any }[]; deleted: { table: string; id: string }[]; stamp: string; /** the save had already been done; read it again */ reload?: boolean }
 
 const URL_KEY = 'littlenap-api-url';
 const ls = {
@@ -63,12 +65,14 @@ async function call(req: Record<string, unknown>): Promise<any> {
   if (!url) throw new ApiError('No server connected', 'SETUP');
   let res: any;
   let r: Response;
+  const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 100_000); // a dead connection must not hang for ever
   try {
-    r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(req) });
+    r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(req), signal: stop.signal });
   } catch {
+    clearTimeout(timer);
     throw new ApiError('Cannot reach the server. Check the internet connection and the Web app URL.', 'NETWORK');
   }
-  try { res = await r.json(); } catch { throw new ApiError('The server did not return valid data. Is the Web app URL correct and access set to "Anyone"?', 'NETWORK'); }
+  try { res = await r.json(); } catch { throw new ApiError('The server did not return valid data. Is the Web app URL correct and access set to "Anyone"?', 'NETWORK'); } finally { clearTimeout(timer); }
   if (!res.ok) throw new ApiError(res.error || 'Request failed', res.code);
   return res;
 }
@@ -79,7 +83,8 @@ export const api = {
   logout: (token: string) => call({ action: 'logout', token }).catch(() => undefined),
   bootstrap: (token: string, all = false): Promise<Boot> => call({ action: 'bootstrap', token, all }),
   stamp: (token: string): Promise<{ stamp: string }> => call({ action: 'stamp', token }),
-  commit: (token: string, name: string, ops: Op[], note: string): Promise<Applied> => call({ action: 'commit', token, name, ops, note }),
+  /** `rid` marks this one request: sent twice (weak connection), it is booked once */
+  commit: (token: string, name: string, ops: Op[], note: string, rid: string): Promise<Applied> => call({ action: 'commit', token, name, ops, note, rid }),
   history: (token: string, ref: string): Promise<{ entries: HistoryEntry[] }> => call({ action: 'history', token, ref }),
   upload: (token: string, folder: string, f: { name: string; mime: string; base64: string }): Promise<{ fileId: string }> =>
     call({ action: 'upload', token, folder, name: f.name, mime: f.mime, data: f.base64 }),

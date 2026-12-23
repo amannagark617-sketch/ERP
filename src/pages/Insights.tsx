@@ -1,5 +1,5 @@
 import { useStore, useAuth } from '../store';
-import { approvalRoute, invoicesOf, isLowStock, isOpenPO, onOrder, orderNow, poValue, receiptBalance, stockOnHand, totalPending, vendorOf } from '../domain';
+import { invoicesOf, isOpenPO, onOrder, orderNow, poValue, receiptBalance, stockOnHand, toOrder, totalPending, vendorOf } from '../domain';
 import { Card, Empty, Link, Table } from '../ui';
 import { fmtDate, inr, num, today } from '../utils';
 import { MONTHS } from '../shared/dates';
@@ -95,10 +95,10 @@ export function ManagerInsights() {
       </Card>
       <Card title="Needs your attention">
         <ul className="plain">
-          <li><b>{waiting.length}</b> PO(s) waiting for approval{waiting.length > 0 && <> · oldest from {fmtDate(waiting.map(p => p.date).sort()[0])} · <Link to="/pos">review</Link></>}</li>
-          <li><b>{open.filter(p => p.expectedDate < today()).length}</b> delivery(ies) overdue from vendors</li>
-          <li><b>{s.pos.filter(p => p.status === 'Rejected').length}</b> rejected PO(s) waiting for Purchase to fix</li>
-          <li>Largest approval waiting: <b>{waiting.length ? inr(Math.max(...waiting.map(p => poValue(p)))) : '—'}</b>{waiting.length > 0 && <span className="mut"> · route {approvalRoute(waiting.sort((a, b) => poValue(b) - poValue(a))[0]).join(' → ') || 'direct'}</span>}</li>
+          <li><b>{waiting.length}</b> waiting for approval{waiting.length > 0 && <> · oldest from {fmtDate(waiting.map(p => p.date).sort()[0])} · <Link to="/pos">review</Link></>}</li>
+          <li><b>{open.filter(p => p.expectedDate < today()).length}</b> overdue from vendors</li>
+          <li><b>{s.pos.filter(p => p.status === 'Rejected').length}</b> rejected, for Purchase to correct</li>
+          <li>Largest approval waiting: <b>{waiting.length ? inr(Math.max(...waiting.map(p => poValue(p)))) : '—'}</b></li>
         </ul>
       </Card>
     </div>
@@ -134,12 +134,12 @@ export function PayablesAgeing() {
 /** What runs short and whether an open PO already covers it. */
 export function StockWatch() {
   const s = useStore();
-  const low = s.items.filter(i => i.active && isLowStock(s, i)).map(i => ({ i, have: stockOnHand(s, i.id), ord: onOrder(s, i.id), need: orderNow(s, i) })).sort((a, b) => b.need - a.need);
+  const low = toOrder(s).map(i => ({ i, have: stockOnHand(s, i.id), ord: onOrder(s, i.id), need: orderNow(s, i) })).sort((a, b) => b.need - a.need);
   if (!low.length) return null;
   return (
-    <Card title="Running low" actions={<Link to="/stock/order" className="btn sm">See all {low.length}</Link>}>
+    <Card title="Order now" actions={<Link to="/stock/order" className="btn sm">See all {low.length}</Link>}>
       <Table><table>
-        <thead><tr><th>Item</th><th className="r">In stock</th><th className="r">On order</th><th className="r">Still to order</th></tr></thead>
+        <thead><tr><th>Item</th><th className="r">In stock</th><th className="r">On order</th><th className="r">To order</th></tr></thead>
         <tbody>{low.slice(0, 6).map(({ i, have, ord, need }) => (
           <tr key={i.id}><td><b>{i.name}</b></td><td className="r nw bad">{num(have)} {i.unit}</td><td className="r">{num(ord)}</td><td className="r">{need ? <b>{num(need)}</b> : <span className="ok">covered</span>}</td></tr>
         ))}</tbody>

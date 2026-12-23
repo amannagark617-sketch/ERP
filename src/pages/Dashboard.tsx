@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Boxes, ClipboardList, PackageCheck, Wallet } from 'lucide-react';
 import { useAuth, useSnap, useStore } from '../store';
-import { approvalRoute, displayStatus, isDelayed, isLowStock, isOpenPO, isReceivable, outstanding, poValue, receiptBalance, vendorOf } from '../domain';
+import { displayStatus, isDelayed, isOpenPO, isReceivable, outstanding, poValue, receiptBalance, toOrder, vendorOf } from '../domain';
 import { Badge, Card, Empty, Link, PageHead, QuickApprove, Stat, Table } from '../ui';
 import { fmtDate, inr, inr0, today } from '../utils';
 import type { PurchaseOrder } from '../types';
@@ -23,13 +23,13 @@ export default function Dashboard() {
     s.pos.filter(p => p.status === 'Approved' && p.advanceStatus !== 'Requested').forEach(p => inbox.push({ to: `/pos/${p.id}`, text: `${p.poNo} is ready to send to the vendor`, sub: name(p.vendorId) }));
     delayed.forEach(p => inbox.push({ to: `/pos/${p.id}`, text: `${p.poNo} is delayed – follow up`, sub: `Expected ${fmtDate(p.expectedDate)}` }));
   }
-  if (can('po.approve')) s.pos.filter(p => p.status === 'Pending ' + role).forEach(p => inbox.push({ to: `/pos/${p.id}`, text: `Approve ${p.poNo} · ${name(p.vendorId)}`, sub: `${inr(poValue(p))} · route ${approvalRoute(p).join(' → ')}`, po: p }));
+  if (can('po.approve')) s.pos.filter(p => p.status === 'Pending ' + role).forEach(p => inbox.push({ to: `/pos/${p.id}`, text: `Approve ${p.poNo} · ${name(p.vendorId)}`, sub: inr(poValue(p)), po: p }));
   if (can('advance.pay')) s.pos.filter(p => p.advanceStatus === 'Requested').forEach(p => inbox.push({ to: '/accounts', text: `Pay advance for ${p.poNo}`, sub: inr(p.advanceAmount) }));
   if (can('invoice.accept')) s.receipts.filter(r => !r.accepted).forEach(r => inbox.push({ to: '/accounts', text: `Accept invoice ${r.invoiceNo}`, sub: inr(r.grandTotal) }));
   if (can('receipt.create')) s.pos.filter(p => isReceivable(s, p)).forEach(p => inbox.push({ to: `/receipts/${p.id}/new`, text: `Receive goods for ${p.poNo}`, sub: name(p.vendorId) }));
   if (can('master.manage')) s.pos.forEach(p => p.lines.filter(l => l.queryStatus === 'Open').forEach(l =>
     inbox.push({ to: '/items', text: `Price query on ${p.poNo}`, sub: l.queryNote ?? '' })));
-  const low = s.items.filter(i => i.active && isLowStock(s, i));
+  const low = toOrder(s);
   if (sees('Stock') && low.length && (can('master.manage') || can('receipt.create') || can('po.save'))) inbox.push({ to: '/stock/order', text: `${low.length} item${low.length === 1 ? '' : 's'} to order`, sub: low.slice(0, 3).map(i => i.name).join(', ') + (low.length > 3 ? '…' : '') });
 
   const payables = s.receipts.filter(r => r.accepted).reduce((a, r) => a + receiptBalance(s, r), 0);
@@ -51,7 +51,6 @@ export default function Dashboard() {
         {can('advance.pay') && <Stat to="/accounts" label="Advances to pay" value={advDue} tone={advDue ? 'amber' : 'green'} />}
         {can('invoice.accept') && <Stat to="/accounts" label="Invoices to accept" value={toAccept} tone={toAccept ? 'amber' : 'green'} />}
         {sees('Accounts') && <Stat to="/accounts" label="Payables outstanding" value={inr0(payables)} />}
-        {sees('Stock') && <Stat to="/stock/order" label="Items to order" value={low.length} tone={low.length ? 'amber' : 'green'} />}
       </div>
       {inbox.length > 0 && <Card title="To do">
         <ul className="todo">{inbox.slice(0, more ? 200 : 6).map((i, k) => (

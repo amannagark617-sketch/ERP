@@ -53,6 +53,9 @@ export const stockIndex = perState((s): StockIndex => {
       if (u) { u.qty += m.qty; if (m.date < u.first) u.first = m.date; } else used.set(m.itemId, { qty: m.qty, first: m.date });
     }
   });
+  // what came back from production was not used
+  s.stock.forEach(m => { if (m.type === 'ADJUST' && m.toDept && m.qty > 0 && m.date >= from) { const u = used.get(m.itemId); if (u) u.qty = Math.max(0, u.qty - m.qty); } });
+  Object.entries(s.fifoBase ?? {}).forEach(([k, b]) => { const id = k.slice(0, k.indexOf('|')); if (b.moved && !last.has(id)) seen(id, b.moved); });
   born.forEach((d, id) => { if (!last.has(id)) last.set(id, d); });
   const total = new Map<string, number>();
   pos.forEach((q, k) => pos.set(k, q6(q)));
@@ -90,7 +93,7 @@ export function levelOf(s: AppState, item: Item): Level {
   let use = item.dailyUse || 0, useFrom: Level['useFrom'] = use > 0 ? 'typed' : '';
   if (!use) {
     const u = ix.used.get(item.id);
-    if (u) {
+    if (u?.qty) {
       const days = Math.max(MIN_DAYS, Math.round((Date.parse(today()) - Date.parse(u.first)) / 864e5) + 1);
       use = Math.round((u.qty / Math.min(days, WINDOW_DAYS)) * 1000) / 1000; useFrom = 'issues';
     }
@@ -112,7 +115,7 @@ export function levelOf(s: AppState, item: Item): Level {
 /** How much to order now: up to the maximum level (or twice the minimum when no maximum can be worked out), less what is already coming. */
 export function suggestOrder(s: AppState, item: Item, coming: number): number {
   const l = levelOf(s, item);
-  if (l.band !== 'out' && l.band !== 'low' && l.band !== 'mid') return 0;
+  if (l.band !== 'out' && l.band !== 'low') return 0; // exactly the items marked “Order now”
   const target = l.max > 0 ? Math.max(l.max, item.minStock || 0) : 2 * (item.minStock || 0);
   return wholePacks(parsePack(item.pack, item.unit), Math.max(0, Math.ceil(target - (stockIndex(s).total.get(item.id) ?? 0) - coming)));
 }

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Plus } from 'lucide-react';
 import { useAuth, useStore } from '../store';
 import { displayStatus, isDelayed, isOpenPO, outstanding, payStatus, pendingValue, poValue, totalPending, vendorOf } from '../domain';
-import { Badge, Card, Empty, Link, PageHead, QuickApprove, SearchBox, Table, Tabs } from '../ui';
+import { Badge, Card, Empty, Link, Older, PageHead, QuickApprove, SearchBox, Table, Tabs } from '../ui';
 import { fmtDate, inr } from '../utils';
 
 const TABS = ['All', 'Awaiting approval', 'Open', 'Delayed', 'Closed'] as const;
@@ -35,7 +35,7 @@ export default function PoList() {
               <tr key={p.id} className={isDelayed(s, p) ? 'hl' : ''}>
                 <td><Link to={`/pos/${p.id}`}>{p.poNo}</Link></td><td className="nw">{fmtDate(p.date)}</td><td>{vendorOf(s, p.vendorId)?.name}</td><td>{p.department}</td>
                 <td className="r">{inr(poValue(p))}</td><td className="nw">{fmtDate(p.expectedDate)}</td>
-                <td className="r">{p.status === 'Sent to Vendor' ? totalPending(s, p) : '—'}</td><td className="r">{p.status === 'Sent to Vendor' && totalPending(s, p) > 0 ? inr(pendingValue(s, p)) : '—'}</td>
+                <td className="r">{p.status === 'Sent to Vendor' ? totalPending(s, p) : ''}</td><td className="r">{p.status === 'Sent to Vendor' && totalPending(s, p) > 0 ? inr(pendingValue(s, p)) : ''}</td>
                 <td><Badge>{displayStatus(s, p)}</Badge> {isDelayed(s, p) && <Badge>Delay</Badge>}</td>
                 {sees('Accounts') && <><td>{(p.status === 'Sent to Vendor' || p.advanceStatus === 'Advance Paid' || p.advanceStatus === 'Fully Paid') ? <span className={payStatus(s, p).tone}>{payStatus(s, p).label}</span> : <span className="mut">—</span>}</td><td className="r">{inr(outstanding(s, p.id))}</td></>}
                 {rows.some(mine) && <td><QuickApprove po={p} /></td>}
@@ -45,6 +45,7 @@ export default function PoList() {
         )}
         {rows.length > limit && <button className="btn" onClick={() => setLimit(limit + 100)}>Show more ({rows.length - limit} left)</button>}
       </Card>
+      <Older />
     </>
   );
 }

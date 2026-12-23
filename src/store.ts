@@ -1,13 +1,14 @@
 import { barcodeClash } from './scan';
 import { useSyncExternalStore } from 'react';
 import { AppState, HistoryEntry, Item, PoLine, PurchaseOrder, ReceiptLine, RoleInfo, User, Vendor } from './types';
-import { Flat, diff, emptyFlat, flatten, nest } from './model';
+import { Flat, Op, diff, emptyFlat, flatten, landed, likeness, nest } from './model';
+import type { FifoBase } from './shared/fifo';
 import { Applied, ApiError, api, isConnected } from './api';
 import { applyConfig, cfg } from './config';
-import { advanceAvailable, approvalRoute, computeReceipt, dueDateFor, itemOf, lineName, poValue, receiptBalance, receivedQty, sameLine, stockOnHand, vendorOf } from './domain';
+import { advanceAvailable, approvalRoute, computeReceipt, dueDateFor, hasStockEntries, itemOf, itemTax, lineName, maxReceive, pendingQty, poValue, receiptBalance, receiptPaid, sameLine, stockOnHand, vendorOf } from './domain';
 import { normBrand } from './shared/keys';
 import { parsePack, q6, snapTo } from './shared/pack';
-import { UploadFile, fileToUpload, num, round2, today, uid } from './utils';
+import { UploadFile, fileToUpload, inr, num, round2, today, uid } from './utils';
 import { DATA_TABLES } from './shared/schema';
 import { ImportPlan, ImportRow, patchOf } from './importItems';
 
@@ -21,7 +22,7 @@ export interface Snap {
   busy: number;      // saves in flight
   syncedAt: number;
   error: string;
-  /** older settled records are not loaded; "Load full history" fetches them */
+  /** older settled records are not loaded; "Show older" fetches them */
   partial: boolean;
   cutoff: string;
   /** version of the pasted Code.gs (0 = older than version numbers) */
@@ -32,8 +33,10 @@ export interface Snap {
 const SESSION_KEY = 'littlenap-session';
 let token = '';
 let lastStamp = '';
-let loadAll = false;
-let stockBase: Record<string, number> = {};
+/** until when the full history stays loaded: it is heavy, so it is not fetched again and again */
+let allUntil = 0;
+const loadAll = () => Date.now() < allUntil;
+let stockBase: Record<string, number> = {}, fifoBase: Record<string, FifoBase> | undefined;
 let flat: Flat = emptyFlat();
 let snap: Snap = { phase: 'boot', user: null, roles: [], state: nest(flat), busy: 0, syncedAt: 0, error: '', partial: false, cutoff: '', server: 0, issues: [] };
 const listeners = new Set<() => void>();
@@ -53,6 +56,8 @@ export const useAuth = () => {
   };
 };
 export const currentToken = () => token;
+/** What the app shows right now (for the tests). */
+export const peek = () => snap;
 
 const store = {
   get: () => { try { return sessionStorage.getItem(SESSION_KEY) || localStorage.getItem(SESSION_KEY); } catch { return null; } },
@@ -71,10 +76,11 @@ function applyBoot(b: Awaited<ReturnType<typeof api.bootstrap>>) {
   const f = emptyFlat();
   for (const k of DATA_TABLES) f[k] = b.data[k] ?? [];
   flat = f;
-  stockBase = b.stockBase || {};
+  stockBase = b.stockBase || {}; fifoBase = b.fifoBase;
   lastStamp = b.stamp;
   applyConfig(b.config.settings, b.config.approvers);
-  set({ user: b.user, roles: b.config.roles, state: nest(flat, stockBase), syncedAt: Date.now(), phase: 'ready', error: '', partial: b.partial, cutoff: b.cutoff, server: b.server ?? 0, issues: b.issues ?? [] });
+  cfg.admin = b.user.permissions.includes('master.manage');
+  set({ user: b.user, roles: b.config.roles, state: nest(flat, stockBase, fifoBase), syncedAt: Date.now(), phase: 'ready', error: '', partial: b.partial, cutoff: b.cutoff, server: b.server ?? 0, issues: b.issues ?? [] });
 }
 
 export async function init() {
@@ -82,7 +88,7 @@ export async function init() {
   const saved = store.get();
   if (saved) {
     token = saved;
-    try { return applyBoot(await api.bootstrap(token, loadAll)); } catch (e) {
+    try { return applyBoot(await api.bootstrap(token, loadAll())); } catch (e) {
       if (e instanceof ApiError && e.code !== 'AUTH') { set({ phase: 'login', error: e.message }); return; }
       token = ''; store.del();
     }
@@ -95,7 +101,7 @@ export async function login(loginId: string, password: string, keep = false) {
   token = r.token;
   store.put(token, keep);
   lastLogin.set(loginId.trim());
-  applyBoot(r.boot ?? await api.bootstrap(token, loadAll)); // an older Code.gs does not send the data along
+  applyBoot(r.boot ?? await api.bootstrap(token, loadAll())); // an older Code.gs does not send the data along
 }
 /** Try again with the session we already have (after the internet was gone). */
 export const hasSession = () => !!store.get();
@@ -103,7 +109,7 @@ export const retry = () => { set({ phase: 'boot', error: '' }); return init(); }
 
 export async function logout() {
   if (token) await api.logout(token);
-  token = ''; store.del(); flat = emptyFlat(); loadAll = false;
+  token = ''; store.del(); flat = emptyFlat(); allUntil = 0; lost = null;
   set({ phase: isConnected() ? 'login' : 'setup', user: null, state: nest(flat), error: '' });
 }
 
@@ -113,13 +119,13 @@ export const goLogin = () => set({ phase: 'login' });
 /** Re-read everything from the Sheet. */
 export async function reload() {
   if (!token) return;
-  try { applyBoot(await api.bootstrap(token, loadAll)); } catch (e) {
+  try { applyBoot(await api.bootstrap(token, loadAll())); } catch (e) {
     if (e instanceof ApiError && e.code === 'AUTH') { token = ''; store.del(); set({ phase: 'login', user: null, error: (e as Error).message }); return; }
     throw e;
   }
 }
 
-export async function loadFullHistory() { loadAll = true; await reload(); }
+export async function loadFullHistory() { allUntil = Date.now() + 15 * 60_000; await reload(); }
 
 // Cheap check for news every 30 s: only reloads when the spreadsheet actually changed.
 setInterval(async () => {
@@ -134,19 +140,43 @@ export const fetchHistory = async (ref: string): Promise<HistoryEntry[]> => (awa
 
 // ------------------------------------------------------------------ saving
 let chain: Promise<unknown> = Promise.resolve();
+/** A save whose answer never came. If the same thing is saved again, the very same request goes out, so it cannot be booked twice. */
+let lost: { like: string; ops: Op[]; note: string; rid: string; at: number } | null = null;
+const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-/** Apply a change locally, send it to the Sheet, and roll back by reloading if the server refuses. */
+/** Send one save; a dropped connection is tried again by itself (the server knows the request by its number). */
+async function send(name: string, ops: Op[], note: string, rid: string): Promise<Applied> {
+  for (let i = 0; ; i++) {
+    try { return await api.commit(token, name, ops, note, rid); } catch (e) {
+      const again = e instanceof ApiError && e.code === 'NETWORK' && snap.server >= 6 && i < 2 && !(typeof navigator !== 'undefined' && navigator.onLine === false);
+      if (!again) throw e;
+      await wait(i ? 4000 : 1500);
+    }
+  }
+}
+
+/** Show a change at once, send it to the Sheet, and take it back when it could not be saved. */
 function mutate(name: string, note: string | (() => string), fn: (draft: AppState) => void): Promise<void> {
   const run = async () => {
     const draft = structuredClone(snap.state);
     fn(draft); // business-rule errors are thrown here, before anything is sent
     const next = flatten(draft);
-    const ops = diff(flat, next);
+    let ops = diff(flatten(snap.state), next, snap.server < 6);
     if (!ops.length) return;
+    let text = typeof note === 'function' ? note() : note, rid = uid() + uid();
+    const like = likeness(name, ops, flat), before = flat;
+    const repeated = !!lost && lost.like === like && Date.now() - lost.at < 30 * 60_000;
+    if (repeated) ({ ops, note: text, rid } = lost!); // the same change once more
     flat = next;
-    set({ state: nest(flat, stockBase), busy: snap.busy + 1 });
+    set({ state: nest(flat, stockBase, fifoBase), busy: snap.busy + 1 });
     try {
-      const res: Applied = await api.commit(token, name, ops, typeof note === 'function' ? note() : note);
+      const res = await send(name, ops, text, rid);
+      lost = null;
+      if (res.reload) { set({ busy: snap.busy - 1 }); await reload(); return; }
+      if (repeated) { // it went out with the IDs of the first try
+        const sent = new Set(ops.filter(o => o.t === 'upsert').map(o => o.table + o.row.id));
+        for (const o of diff(before, next)) if (o.t === 'upsert' && !before[o.table].some(r => r.id === o.row.id) && !sent.has(o.table + o.row.id)) flat[o.table] = flat[o.table].filter(r => r.id !== o.row.id);
+      }
       for (const { table, row } of res.applied) {
         const rows = (flat as any)[table] as any[];
         const i = rows.findIndex(r => r.id === row.id);
@@ -154,10 +184,15 @@ function mutate(name: string, note: string | (() => string), fn: (draft: AppStat
       }
       for (const { table, id } of res.deleted) (flat as any)[table] = (flat as any)[table].filter((r: any) => r.id !== id);
       lastStamp = res.stamp;
-      set({ state: nest(flat, stockBase), busy: snap.busy - 1, syncedAt: Date.now() });
+      set({ state: nest(flat, stockBase, fifoBase), busy: snap.busy - 1, syncedAt: Date.now() });
     } catch (e) {
-      set({ busy: snap.busy - 1 });
-      await reload().catch(() => undefined); // drop the optimistic change and show the real data
+      const offline = e instanceof ApiError && e.code === 'NETWORK';
+      if (offline) lost = { like, ops, note: text, rid, at: Date.now() };
+      flat = before; // never leave something on the screen that is not in the Sheet
+      set({ state: nest(flat, stockBase, fifoBase), busy: snap.busy - 1 });
+      const fresh = await reload().then(() => true, () => false);
+      if (offline && fresh && landed(ops, flat)) { lost = null; return; } // it was saved; only the answer got lost
+      if (offline) throw new ApiError('NOT saved: no connection. Your entry is still here. Check the internet and press the button again.', 'NETWORK');
       throw e;
     }
   };
@@ -206,8 +241,8 @@ const CHUNK = 250;
 
 export const actions = {
   /** Create or edit a PO. Prices always come from the vendor's price list. */
-  savePO(input: PoInput, submit: boolean): Promise<string> {
-    const id = input.id ?? uid();
+  savePO(input: PoInput, submit: boolean, newId = uid()): Promise<string> {
+    const id = input.id ?? newId;
     const note = (input.id ? 'PO edited' : 'Draft created') + (submit ? ' and submitted for approval' : '');
     return mutate('po.save', note, s => {
       const vendor = vendorOf(s, input.vendorId);
@@ -217,10 +252,11 @@ export const actions = {
         const vi = vendor.items.find(i => sameLine(i, { itemId: l.itemId, brand }));
         if (!vi) throw new Error('This item / brand is not on the vendor\'s price list');
         const old = s.pos.find(p => p.id === id)?.lines.find(x => sameLine(x, { itemId: l.itemId, brand }));
-        return { ...(old ?? {}), itemId: l.itemId, brand: vi.brand ? vi.brand : brand, qty: l.qty, price: old ? old.price : vi.price }; // price is not editable
+        return { ...(old ?? {}), itemId: l.itemId, brand: vi.brand ? vi.brand : brand, qty: l.qty, price: vi.price }; // always the vendor's price of today; nobody types it
       });
       if (!lines.length) throw new Error('Add at least one item with a quantity');
       if (input.advanceRequired && !(input.advanceAmount > 0)) throw new Error('Enter the advance amount');
+      if (input.advanceRequired && input.advanceAmount > round2(lines.reduce((a, l) => a + l.qty * l.price * (1 + itemTax(s, l.itemId) / 100), 0)) + 1) throw new Error('The advance is more than the PO is worth');
       let po = s.pos.find(p => p.id === id);
       if (po) {
         if (po.status !== 'Draft' && po.status !== 'Rejected') throw new Error('This PO can no longer be edited');
@@ -262,6 +298,7 @@ export const actions = {
       const po = findPO(s, id);
       if (po.advanceStatus !== 'Requested') throw new Error('No advance is pending for this PO');
       if (!(amount > 0)) throw new Error('Enter the amount paid');
+      if (amount > po.advanceAmount + 0.005) throw new Error(`The approved advance is ${inr(po.advanceAmount)}`);
       s.payments.push({ id: uid(), poId: id, kind: 'advance', amount: round2(amount), date, screenshot });
       po.advanceStatus = fully ? 'Fully Paid' : 'Advance Paid';
     }),
@@ -277,10 +314,18 @@ export const actions = {
     if (poFile) po.poFile = poFile;
   }),
 
-  /** Goods receipt = stock in. PO quantity edits are honoured only when the invoice does not match the PO. */
+  /** The rest will not come: nothing more is expected, and the items can be ordered elsewhere. */
+  closePO: (id: string, why: string) => mutate('po.close', `Closed, the rest will not come${why ? ` – ${why}` : ''}`, s => {
+    const po = findPO(s, id);
+    if (po.status !== 'Sent to Vendor' && po.status !== 'Approved') throw new Error('Only an approved PO can be closed');
+    po.status = 'Closed';
+    if (po.advanceStatus === 'Requested') po.advanceStatus = 'Not Required';
+  }),
+
+  /** Goods receipt = stock in. */
   createReceipt: (input: {
     poId: string; invoiceNo: string; invoiceDate: string; receivedDate: string; invoiceTotal: number; invoiceFile?: string;
-    lines: { itemId: string; brand: string; qty: number; taxRate: number; poQty?: number }[];
+    lines: { itemId: string; brand: string; qty: number; taxRate: number }[];
   }) => {
     let note = `Goods received, invoice ${input.invoiceNo.trim()}`;
     return mutate('receipt.create', () => note, s => {
@@ -288,6 +333,7 @@ export const actions = {
       if (po.status === 'Approved') { // goods arrived before Purchase marked it sent: receiving counts as sent
         po.status = 'Sent to Vendor'; po.sentVia = 'Received directly'; po.sentTo = 'Factory';
         note += ' (PO was not marked as sent – received directly)';
+        if (po.advanceStatus === 'Requested') po.advanceStatus = 'Not Required'; // the bill is paid in full instead
       } else if (po.status !== 'Sent to Vendor') throw new Error('PO is not approved yet');
       const invNo = input.invoiceNo.trim();
       if (!invNo) throw new Error('Enter the invoice number');
@@ -300,11 +346,9 @@ export const actions = {
       for (const l of picked) {
         const pl = po.lines.find(x => sameLine(x, l));
         if (!pl) throw new Error('This item / brand is not on the PO');
-        if (l.poQty !== undefined && l.poQty !== pl.qty) {
-          note += `; PO quantity of ${lineName(s, pl)} changed ${pl.qty} → ${l.poQty} (invoice mismatch)`;
-          pl.qty = l.poQty;
-        }
-        if (l.qty > pl.qty - receivedQty(s, po.id, l.itemId, pl.brand) + 1e-6) throw new Error('Received quantity is more than the pending PO quantity');
+        const max = maxReceive(s, po, pl);
+        if (l.qty > max + 1e-6) throw new Error(`${lineName(s, pl)}: at most ${num(max)} can be received. For more, ask the Admin.`);
+        if (l.qty > pendingQty(s, po, pl) + 1e-6) note += `; ${num(q6(l.qty - pendingQty(s, po, pl)))} extra ${lineName(s, pl)}`;
         lines.push({ itemId: l.itemId, brand: pl.brand, qty: l.qty, price: pl.price, taxRate: l.taxRate });
       }
       const t = computeReceipt(lines);
@@ -319,8 +363,41 @@ export const actions = {
     });
   },
 
-  acceptInvoice: (receiptId: string) => mutate('invoice.accept', 'Invoice accepted', s => {
+  /** Goods went back, or the receipt was typed wrong: the quantities that really stayed. Stock and the amount to pay go down together. */
+  correctReceipt: (receiptId: string, keep: { itemId: string; brand: string; qty: number }[], why: string) => {
+    let note = '';
+    return mutate('receipt.correct', () => note, s => {
+      const r = s.receipts.find(x => x.id === receiptId)!;
+      if (!why.trim()) throw new Error('Give a reason');
+      const changes: string[] = [];
+      for (const l of r.lines) {
+        const k = keep.find(x => sameLine(x, l));
+        if (!k || k.qty === l.qty) continue;
+        if (!(k.qty >= 0) || k.qty > l.qty) throw new Error('A receipt can only be made smaller. If more arrived, receive it as a new delivery.');
+        const have = stockOnHand(snap.state, l.itemId, l.brand);
+        if (l.qty - k.qty > have + 1e-6) throw new Error(`Only ${num(have)} of ${lineName(s, l)} still in stock. The rest was already issued.`);
+        changes.push(`${lineName(s, l)} ${num(l.qty)} → ${num(k.qty)}`);
+        l.qty = k.qty;
+      }
+      if (!changes.length) throw new Error('Change at least one quantity');
+      const none = r.lines.every(l => !l.qty), t = computeReceipt(r.lines), other = none ? 0 : r.other || 0, grand = round2(t.grandTotal + other);
+      const adj = Math.min(r.advanceAdjusted, grand);
+      Object.assign(r, { ...t, other, grandTotal: grand, advanceAdjusted: adj, payable: round2(grand - adj), note: `${why.trim()} (${changes.join(', ')})` });
+      if (none) { r.type = 'Cancelled'; r.accepted = true; }
+      if (receiptPaid(s, r) > r.payable + 0.01) throw new Error('This bill is already paid. Settle the money with the vendor and take the goods out under Stock → Issue (“Returned to vendor”).');
+      note = `${none ? 'Receipt cancelled' : 'Receipt corrected'} (${r.invoiceNo}): ${changes.join(', ')} – ${why.trim()}`;
+    });
+  },
+
+  /** `billTotal` = the total printed on the vendor's bill; what is over the goods and tax is freight / other charges. */
+  acceptInvoice: (receiptId: string, billTotal?: number) => mutate('invoice.accept', 'Invoice accepted', s => {
     const r = s.receipts.find(x => x.id === receiptId)!;
+    if (billTotal !== undefined) {
+      if (!(billTotal > 0)) throw new Error('Enter the total of the bill');
+      r.other = round2(billTotal - r.subtotal - r.taxTotal); r.grandTotal = round2(billTotal);
+    }
+    r.advanceAdjusted = Math.min(round2(advanceAvailable(s, r.poId) + r.advanceAdjusted), r.grandTotal); // advance still held pays first, freight included
+    r.payable = round2(r.grandTotal - r.advanceAdjusted);
     r.accepted = true;
     r.acceptedDate = today();
   }),
@@ -359,6 +436,13 @@ export const actions = {
       s.stock.push({ id: uid(), date, itemId: l.itemId, brand: normBrand(l.brand), type: 'OUT', qty, toDept: toDept.trim(), note: [note.trim(), l.how].filter(Boolean).join(' · ') });
     }
   }),
+  /** Material that comes back from production. It returns at the cost it went out with. */
+  returnStock: (l: { itemId: string; brand: string; qty: number }, from: string, note: string, date: string) => mutate('stock.return', `Returned from ${from.trim()}: ${num(l.qty)}`, s => {
+    if (!itemOf(s, l.itemId)) throw new Error('Select an item');
+    if (!(l.qty > 0)) throw new Error('Enter the quantity');
+    if (!from.trim()) throw new Error('Enter where it came back from');
+    s.stock.push({ id: uid(), date, itemId: l.itemId, brand: normBrand(l.brand), type: 'ADJUST', qty: q6(l.qty), toDept: from.trim(), note: note.trim() || 'Returned' });
+  }),
   /** A physical count: only the differences are booked. `book` = what the system showed when the figure was typed, so an issue made meanwhile is not undone. */
   countStock: async (rows: { itemId: string; brand: string; book: number; counted: number }[], date: string, onSaved?: (part: { itemId: string; brand: string }[]) => void) => {
     const diffs = rows.filter(r => q6(r.counted - r.book) !== 0);
@@ -391,7 +475,7 @@ export const actions = {
       onProgress?.(`Saving opening stock ${i + 1}–${Math.min(open.length, i + CHUNK)} of ${open.length}…`);
       const part = open.slice(i, i + CHUNK);
       await mutate('stock.adjust', `Opening stock imported (${part.length})`, s => part.forEach(({ row, item }) => s.stock.push({
-        id: uid(), date, itemId: item?.id ?? ids.get(row)!, brand: normBrand(row.brand), type: 'ADJUST', qty: row.qty!, toDept: '', note: 'Opening stock', price: row.price || 0,
+        id: uid(), date, itemId: item?.id ?? ids.get(row) ?? s.items.find(x => x.name.toLowerCase() === row.name.toLowerCase())!.id, brand: normBrand(row.brand), type: 'ADJUST', qty: row.qty!, toDept: '', note: 'Opening stock', price: row.price || 0,
       })));
     }
   },
@@ -424,12 +508,15 @@ export const actions = {
     if (twin) throw new Error(`Item code ${it.code} is already used for ${twin.name}`);
     const clash = barcodeClash(s, it.id, it.barcode);
     if (clash) throw new Error(`Barcode ${clash.code} is already used for ${clash.name}`);
-    if (it.id) Object.assign(s.items.find(x => x.id === it.id)!, it);
+    const cur = it.id && s.items.find(x => x.id === it.id);
+    if (cur && it.unit && it.unit.trim().toLowerCase() !== cur.unit.trim().toLowerCase() && hasStockEntries(s, cur.id)) throw new Error(`${cur.name} already has stock in ${cur.unit}, so its unit cannot change. Make a new item instead.`);
+    if (cur) Object.assign(cur, it);
     else s.items.push({ id: uid(), name: it.name.trim(), unit: it.unit || 'pcs', category: it.category || '', minStock: it.minStock || 0, tax: it.tax ?? '', barcode: it.barcode ?? '',
       code: it.code?.trim() ?? '', group: it.group?.trim() ?? '', pack: it.pack?.trim() ?? '', dailyUse: it.dailyUse || 0, leadDays: it.leadDays || 0, safety: it.safety || 0, active: true });
   }),
   saveVendor: (v: Omit<Vendor, 'id'> & { id?: string }) => mutate('master.manage', '', s => {
     if (!v.name.trim()) throw new Error('Enter the vendor name');
+    if (s.vendors.some(x => x.id !== v.id && x.name.trim().toLowerCase() === v.name.trim().toLowerCase())) throw new Error('A vendor with this name already exists');
     if (v.id) {
       const cur = s.vendors.find(x => x.id === v.id)!;
       const items = v.items.map(i => ({ ...(cur.items.find(c => sameLine(c, i)) ?? {}), itemId: i.itemId, brand: normBrand(i.brand), price: i.price })); // keep row versions

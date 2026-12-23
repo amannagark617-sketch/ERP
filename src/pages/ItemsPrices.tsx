@@ -1,9 +1,9 @@
 import { Fragment, useMemo, useState } from 'react';
 import { Plus, Upload } from 'lucide-react';
 import { actions, useAuth, useStore } from '../store';
-import { cheapestPerBrand, knownBrands, offersFor, lineName, poOf, vendorOf } from '../domain';
+import { cheapestPerBrand, hasStockEntries, knownBrands, offersFor, lineName, poOf, vendorOf } from '../domain';
 import { normBrand, sameBrand } from '../shared/keys';
-import { Badge, Card, DateInput, Empty, Field, Link, PageHead, SearchBox, Stat, Table, run, sure, toast } from '../ui';
+import { Badge, Card, DateInput, Empty, Field, Link, PageHead, SearchBox, SaveButton, Stat, Table, run, sure, toast } from '../ui';
 import { openingValue, planImport } from '../importItems';
 import { categoriesOf, groupsOf, matches } from './Stock';
 import { inr, today } from '../utils';
@@ -110,11 +110,12 @@ export function ItemEditor({ item, onClose }: { item: Partial<Item> & { name: st
   const [d, setD] = useState(item);
   const num = (k: 'minStock' | 'dailyUse' | 'leadDays' | 'safety', label: string, hint: string) => <Field label={label} hint={hint}><input type="number" min={0} step="any" inputMode="decimal" value={d[k] || ''} onChange={e => setD({ ...d, [k]: +e.target.value })} /></Field>;
   const [scan, setScan] = useState(false);
+  const locked = !!item.id && hasStockEntries(s, item.id);
   return (
     <Card title={d.id ? 'Edit item' : 'New item'}>
       <div className="form2">
         <Field label="Item name"><input value={d.name} onChange={e => setD({ ...d, name: e.target.value })} /></Field>
-        <Field label="Unit"><input value={d.unit ?? ''} onChange={e => setD({ ...d, unit: e.target.value })} /></Field>
+        <Field label="Unit" hint={locked ? 'Fixed: this item already has stock' : undefined}><input disabled={locked} value={d.unit ?? ''} onChange={e => setD({ ...d, unit: e.target.value })} /></Field>
         <Field label="Pack size (optional)" hint="1 roll = 25 mtr · 1 drum = 25 kg · 1 sheet = 48 x 72 inch"><input value={d.pack ?? ''} onChange={e => setD({ ...d, pack: e.target.value })} /></Field>
         <Field label="Item code (optional)"><input value={d.code ?? ''} onChange={e => setD({ ...d, code: e.target.value })} /></Field>
         <Field label="Group"><input list="item-groups" value={d.group ?? ''} onChange={e => setD({ ...d, group: e.target.value })} /><datalist id="item-groups">{groupsOf(s).filter(Boolean).map(g => <option key={g} value={g} />)}</datalist></Field>
@@ -135,7 +136,7 @@ export function ItemEditor({ item, onClose }: { item: Partial<Item> & { name: st
         return { ok: true, text: `${code} added – press Save item` };
       }} />}
       <div className="row">
-        <button className="btn primary" onClick={async () => { if (await run(() => actions.saveItem(d))) onClose(); }}>Save item</button>
+        <SaveButton onClick={async () => { if (await run(() => actions.saveItem(d), 'Item saved')) onClose(); }}>Save item</SaveButton>
         <button className="btn" onClick={onClose}>Cancel</button>
       </div>
     </Card>

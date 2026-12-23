@@ -55,7 +55,7 @@ assert.equal(M.wholePacks(P('1 roll = 25 mtr', 'mtr'), 51), 75); assert.equal(M.
   const kg = M.q6(1 / 60), g = { ...s, pos: [], items: [item('D1', { unit: 'drum' })], stock: [{ ...adj('a', 'D1', 1), price: 10200 }] };
   let paid = 0;
   for (let i = 0; i < 60; i++) { const have = M.stockOnHand(g, 'D1'); g.stock.push(out('o' + i, 'D1', M.snapTo(kg, have))); }
-  assert.equal(M.stockOnHand(g, 'D1'), 0); const r = M.fifo(g); for (const c of Object.values(r.cost)) paid += c; assert.ok(Math.abs(paid - 10200) < 0.5, paid);
+  assert.equal(M.stockOnHand(g, 'D1'), 0); const r = M.fifo(g); for (const [k, c] of Object.entries(r.cost)) if (k !== 'a') paid += c; assert.ok(Math.abs(paid - 10200) < 0.5, paid);
 }
 { const g = { ...s, pos: [], items: [item('R', { ...lvl, unit: 'mtr', pack: '1 roll = 25 mtr' })], stock: [adj('a', 'R', 1)] }; assert.equal(M.orderNow(g, g.items[0]), 50, '29 metres short = 2 whole rolls'); }
 { const q = M.planImport({ ...s, items: [], stock: [] }, 'Item Name,Unit,Pack Size\nFabric,Mtrs,1 roll = 25 mtr\nGlue,drum,rubbish'); assert.equal(q.add[0].pack, '1 roll = 25 mtr'); assert.equal(q.add[1].pack, undefined); assert.equal(q.problems.length, 1); }

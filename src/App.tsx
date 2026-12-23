@@ -1,5 +1,5 @@
 import { Component, ReactElement, ReactNode, Suspense, lazy, useEffect, useState } from 'react';
-import { goLogin, init, loadFullHistory, logout, reload, useSnap, useStore } from './store';
+import { goLogin, init, logout, reload, useSnap, useStore } from './store';
 import { api, getApiUrl, linkedUrl, saveApiUrl } from './api';
 import { SERVER_URL } from './serverUrl';
 import { SERVER_VERSION } from './shared/version';
@@ -10,7 +10,6 @@ import { currentToken } from './store';
 import Dashboard from './pages/Dashboard';
 import { Login, Setup } from './pages/Login';
 import { Overlays, ask, run, sure, toast } from './ui';
-import { fmtDate } from './utils';
 import { installNow, useInstall } from './install';
 
 // Only the screen being opened is downloaded: quick on a phone
@@ -89,7 +88,9 @@ const ICON: Record<string, ReactElement> = {
   '/accounts': <Wallet size={20} />, '/vendors': <Store size={20} />, '/items': <Tags size={20} />, '/admin': <Users size={20} />,
 };
 const SHORT: Record<string, string> = { Dashboard: 'Home', 'Purchase Orders': 'Orders', 'Goods Receipt': 'Receive', 'Items & Prices': 'Items', 'Users & Access': 'Users' };
-const initials = (n: string) => n.split(/\s+/).filter(Boolean).slice(0, 2).map(x => x[0]).join('').toUpperCase() || '?';
+/** Screen names in the Roles tab stay as they are; people read these */
+const LABEL: Record<string, string> = { 'Goods Receipt': 'Receive goods', Dashboard: 'Home' };
+const initials = (n: string) => n.replace(/[^\p{L}\s]/gu, ' ').split(/\s+/).filter(Boolean).slice(0, 2).map(x => x[0]).join('').toUpperCase() || '?';
 
 export default function App() {
   return <><Screen /><Overlays /></>;
@@ -122,7 +123,7 @@ function Screen() {
   const here = ALL_NAV.find(([to]) => (to === '/' ? path === '/' || path === '' : path === to || path.startsWith(to + '/')))?.[0];
   const allowed = NAV.some(([to]) => to === here);
   const link = ([to, label]: [string, string], short = false) => (
-    <a key={to} href={'#' + to} className={to === here ? 'active' : ''} aria-current={to === here ? 'page' : undefined} onClick={() => setMore(false)}>{ICON[to]}<span>{(short && SHORT[label]) || label}</span><Waiting to={to} /></a>
+    <a key={to} href={'#' + to} className={to === here ? 'active' : ''} aria-current={to === here ? 'page' : undefined} onClick={() => setMore(false)}>{ICON[to]}<span>{(short && SHORT[label]) || LABEL[label] || label}</span><Waiting to={to} /></a>
   );
   const logo = <a className="brand" href="#/"><img src={import.meta.env.BASE_URL + 'logo.png'} alt="" /><span><b>{cfg.company}</b><small>Purchase to inventory</small></span></a>;
   const who = <><div className="avatar">{initials(user.name)}</div><div><b>{user.name}</b><small>{user.role}</small></div></>;
@@ -159,10 +160,6 @@ function Screen() {
         {s.error && <div className="warn">{s.error}</div>}
         {s.server < SERVER_VERSION && user.permissions.includes('users.manage') && (
           <div className="warn"><b>The Google script is older than this app.</b> Until it is updated some things will not be saved. In the Google Sheet: Extensions → Apps Script → paste the new Code.gs, run <b>setup</b>, then Deploy → Manage deployments → Edit → New version.</div>
-        )}
-        {s.partial && (
-          <div className="note slim">Open work, and everything since {fmtDate(s.cutoff)}.{' '}
-            <a href="#" onClick={e => { e.preventDefault(); run(loadFullHistory, 'Full history loaded'); }}>Load full history</a></div>
         )}
         {allowed ? <Guard resetKey={path}><div className="page" key={here}><Suspense fallback={<p className="mut">Opening…</p>}><Route path={path} /></Suspense></div></Guard> : (
           <div className="note">This screen is not part of your role ({user.role}). <a href="#/">Go to your home screen</a></div>

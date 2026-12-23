@@ -99,10 +99,10 @@ export const TABLES = {
     cols: [
       c('grnNo', 'GRN No'), c('type', 'Type (Invoice / Opening)'), c('poNo', 'PO No'), c('vendorName', 'Vendor'),
       c('invoiceNo', 'Invoice No / Reference'), c('invoiceDate', 'Invoice Date', 'date'), c('receivedDate', 'Received Date (Factory In)', 'date'),
-      c('subtotal', 'Sub-total', 'num'), c('taxTotal', 'Tax', 'num'), c('grandTotal', 'Grand Total', 'num'),
+      c('subtotal', 'Sub-total', 'num'), c('taxTotal', 'Tax', 'num'), c('other', 'Freight / Other', 'num'), c('grandTotal', 'Grand Total', 'num'),
       c('advanceAdjusted', 'Advance Adjusted', 'num'), c('payable', 'Payable', 'num'), c('dueDate', 'Payment Due Date', 'date'),
       c('accepted', 'Accepted by Accounts (Yes/No)', 'bool'), c('acceptedDate', 'Accepted Date', 'date'),
-      c('invoiceFile', 'Invoice File (Drive ID)'), c('createdBy', 'Created By'),
+      c('note', 'Note'), c('invoiceFile', 'Invoice File (Drive ID)'), c('createdBy', 'Created By'),
       c('poId', 'PO Key'), c('vendorId', 'Vendor ID'), c('id', 'Receipt Key'),
     ],
   },
@@ -146,11 +146,12 @@ const NOTES: Partial<Record<TableKey, Record<string, string>>> = {
   vendors: { name: 'To add a vendor, just type in the next empty row.', active: 'No = hidden in the app. Use this instead of deleting the row.' },
   items: {
     name: 'To add an item, just type in the next empty row. You may also rename an item here.', code: 'Your own code. Optional.', group: 'e.g. Domestic, OKIN, La-Z-Boy', dailyUse: 'How much is used per day. Leave blank and the app works it out from what is issued.',
-    unit: 'The unit you pay for. Stock and price are always in this unit.', pack: 'Optional, for things bought in one unit and used in another. Examples: 1 roll = 25 mtr   or   1 drum = 25 kg   or   1 sheet = 48 x 72 inch',
+    unit: 'The unit you pay for. Stock and price are always in this unit. Do not change it once the item has stock: make a new item instead.', pack: 'Optional, for things bought in one unit and used in another. Examples: 1 roll = 25 mtr   or   1 drum = 25 kg   or   1 sheet = 48 x 72 inch',
     leadDays: 'Days from ordering to delivery.', safety: 'Blank = 1. Maximum stock = daily use x lead time x safety factor.', minStock: 'The app warns when stock falls to this quantity.', tax: 'Blank = standard rate.',
     barcode: 'Codes printed on the product, with commas between them.', active: 'No = hidden in the app. Use this instead of deleting the row.',
   },
   prices: { vendorName: 'Pick from the list.', itemName: 'Pick from the list.', brand: 'Leave blank if there is no brand.', price: 'One row for each vendor, item and brand. POs already made keep their old price.' },
+  payments: { amount: 'Numbers only. A wrong entry can be corrected here.' },
   stock: { itemName: 'You can type a correction in the next empty row: Date, Item, Quantity and a Note.', type: 'Blank or ADJUST = correction. OUT = issued. IN is written by goods receipts.', qty: 'For a correction: plus adds, minus removes.', price: 'Only for opening stock or corrections that add. Purchases take the PO price.' },
 };
 const LISTS: Partial<Record<TableKey, Record<string, string[] | [string, string, 'from']>>> = {

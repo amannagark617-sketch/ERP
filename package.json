@@ -8,7 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "build:server": "node scripts/build-server.mjs",
-    "test": "node tests/run.mjs && node tests/gas.mjs && node tests/fifo.mjs && node tests/dates.mjs && node tests/scan.mjs && node tests/levels.mjs"
+    "test": "node tests/run.mjs && node tests/gas.mjs && node tests/fifo.mjs && node tests/dates.mjs && node tests/scan.mjs && node tests/levels.mjs && node tests/client.mjs"
   },
   "dependencies": {
     "@zxing/browser": "^0.2.1",

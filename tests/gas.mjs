@@ -10,22 +10,25 @@ const grids = new Map([['Sheet1', { rows: [], color: '' }]]);
 const calls = { n: 0 };   // every call into the fake Sheets API (each is a slow network round trip on the real one)
 const C = (f) => (...a) => { calls.n++; return f(...a); };
 let uiAnswer = 'YES';
+const order = []; // what happened around the lock
 const mkSheet = (name) => {
   const g = grids.get(name);
+  if (g.max === undefined) g.max = 1000; // a new tab has 1,000 rows, and nothing can be written below the last one
   if (g.obj) return g.obj; // stable identity, like the real API
   const ensure = (r, c) => { while (g.rows.length < r) g.rows.push([]); g.rows.forEach(row => { while (row.length < c) row.push(''); }); };
-  const range = (r, c, nr = 1, nc = 1) => chain({ setDataValidation: (v) => { (g.dv = g.dv || {})[c] = v; }, setNote: (v) => { (g.notes = g.notes || {})[c] = v; },
+  const inside = (last) => { if (last > g.max) throw new Error('The coordinates of the range are outside the dimensions of the sheet.'); };
+  const range = (r, c, nr = 1, nc = 1) => (inside(r + nr - 1), chain({ setDataValidation: (v) => { (g.dv = g.dv || {})[c] = v; }, setNote: (v) => { (g.notes = g.notes || {})[c] = v; },
     getValues: C(() => { ensure(r + nr - 1, c + nc - 1); return Array.from({ length: nr }, (_, i) => g.rows[r - 1 + i].slice(c - 1, c - 1 + nc)); }),
     setValues: C((v) => { ensure(r + nr - 1, c + nc - 1); v.forEach((row, i) => row.forEach((x, j) => { g.rows[r - 1 + i][c - 1 + j] = x; })); return range(r, c, nr, nc); }),
     setValue: (x) => { ensure(r, c); g.rows[r - 1][c - 1] = x; return range(r, c, nr, nc); },
     setFontWeight: () => range(r, c, nr, nc), setBackground: () => range(r, c, nr, nc), setNumberFormat: () => range(r, c, nr, nc),
-  });
+  }));
   return (g.obj = chain({
     getFilter: () => g.filter, hideColumns: (c) => { (g.hidden = g.hidden || new Set()).add(c); },
     insertColumnAfter: (c) => { ensure(1, 1); g.rows.forEach(r => r.splice(c, 0, '')); },
     setFrozenRows: () => {}, setTabColor: (c) => { g.color = c; }, getLastColumn: C(() => Math.max(0, ...g.rows.map(r => r.length))),
-    getLastRow: C(() => g.rows.filter(r => r.some(x => x !== '')).length), getMaxRows: () => Math.max(g.rows.length, 1000), getRange: C(range),
-    getDataRange: C(() => range(1, 1, g.rows.length, Math.max(1, ...g.rows.map(r => r.length)))), deleteRow: (i) => { g.rows.splice(i - 1, 1); },
+    getLastRow: C(() => g.rows.filter(r => r.some(x => x !== '')).length), getMaxRows: C(() => g.max), insertRowsAfter: (at, n) => { assert.ok(at <= g.max); g.max += n; }, getRange: C(range),
+    getDataRange: C(() => range(1, 1, g.rows.length, Math.max(1, ...g.rows.map(r => r.length)))), deleteRow: (i) => { inside(i); g.rows.splice(i - 1, 1); g.max--; },
   }));
 };
 const ss = {
@@ -36,15 +39,15 @@ const ss = {
 const props = {}, cache = new Map(), triggers = [], copies = [];
 let updated = 1;
 const ctx = {
-  SpreadsheetApp: { newDataValidation: () => { const o = {}; const b = { requireValueInList: (l) => { o.list = l; return b; }, requireValueInRange: () => { o.range = true; return b; }, setAllowInvalid: () => b, build: () => o }; return b; }, getActiveSpreadsheet: () => ss, openById: () => ss, getUi: () => ({ ButtonSet: { YES_NO: 'YES_NO' }, Button: { YES: 'YES' }, alert: (...a) => (a.length === 3 ? uiAnswer : undefined) }) },
+  SpreadsheetApp: { flush: () => order.push('flush'), newDataValidation: () => { const o = {}; const b = { requireValueInList: (l) => { o.list = l; return b; }, requireValueInRange: () => { o.range = true; return b; }, setAllowInvalid: () => b, build: () => o }; return b; }, getActiveSpreadsheet: () => ss, openById: () => ss, getUi: () => ({ ButtonSet: { YES_NO: 'YES_NO' }, Button: { YES: 'YES' }, alert: (...a) => (a.length === 3 ? uiAnswer : undefined) }) },
   PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] ?? null, setProperty: (k, v) => { props[k] = v; } }) },
   CacheService: { getScriptCache: () => ({ get: k => cache.get(k) ?? null, put: (k, v) => cache.set(k, v), remove: k => cache.delete(k) }) },
-  LockService: { getScriptLock: () => ({ waitLock: () => {}, releaseLock: () => {} }) },
+  LockService: { getScriptLock: () => ({ waitLock: () => order.push('lock'), releaseLock: () => order.push('release') }) },
   DriveApp: {
     getFileById: () => ({ getName: () => 'Little Nap ERP', getLastUpdated: () => ({ getTime: () => updated++ }), makeCopy: (n) => { copies.push(n); } }),
     getFoldersByName: () => ({ hasNext: () => false }), createFolder: () => ({ getFiles: () => ({ hasNext: () => false }) }),
   },
-  ScriptApp: { getProjectTriggers: () => triggers, deleteTrigger: () => {}, newTrigger: (fn) => ({ timeBased: () => ({ onMonthDay: () => ({ atHour: () => ({ create: () => triggers.push({ getHandlerFunction: () => fn }) }) }) }) }) },
+  ScriptApp: { getProjectTriggers: () => triggers, deleteTrigger: (t) => { triggers.splice(triggers.indexOf(t), 1); }, newTrigger: (fn) => ({ timeBased: () => ({ everyDays: () => ({ atHour: () => ({ create: () => triggers.push({ getHandlerFunction: () => fn }) }) }) }) }) },
   Utilities: {
     getUuid: randomUUID, formatDate: (d) => d.toISOString().slice(0, 10),
     newBlob: (bytes, mime, name) => ({ bytes, mime, name }), base64Decode: (s) => [...Buffer.from(s, 'base64')], base64Encode: (b) => Buffer.from(b).toString('base64'),
@@ -54,7 +57,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 vm.runInContext(readFileSync('apps-script/Code.gs', 'utf8'), ctx);
-return { ctx, grids, props, triggers, copies, calls, setAnswer: (a) => { uiAnswer = a; } };
+return { ctx, order, grids, props, triggers, copies, calls, setAnswer: (a) => { uiAnswer = a; } };
 }
 
 const env = makeEnv();
@@ -138,7 +141,7 @@ assert.notEqual(post({ action: 'stamp', token: buyer }).stamp, s1, 'stamp change
 
 // backups
 vm.runInContext('installBackup()', ctx);
-assert.equal(triggers.length, 1); assert.equal(copies.length, 1);
+assert.equal(triggers.length, 1, 'one nightly backup, however often it is switched on'); assert.ok(copies.length >= 2, 'setup makes a copy before it changes an existing sheet');
 console.log('Code.gs smoke test passed (one spreadsheet, 12 tabs, setup, password in sheet, users, multi-vendor prices, PO, stock, stamp, backup)');
 
 // ---- optional sample data through the real Code.gs
@@ -170,6 +173,44 @@ console.log('Code.gs smoke test passed (one spreadsheet, 12 tabs, setup, passwor
   console.log('Code.gs sample data + cleanup passed');
 }
 
+// ---- a real tab has 1,000 rows: saves must go on when it is full, and a save that fails leaves nothing behind
+{
+  const L = grids.get('Log'), S = grids.get('Stock'), issue = (id, rid) => post({ action: 'commit', token: store, name: 'stock.issue', rid, ops: [up('stock', { id, date: '2026-10-13', itemId: 'I1', type: 'OUT', qty: 1, toDept: 'Production' })] });
+  while (L.rows.length < L.max) L.rows.push(L.rows[1].map(x => (x === '' ? '' : 'old')));
+  while (S.rows.length < S.max) S.rows.push([...S.rows[1].map((x, i) => (S.rows[0][i] === 'Key' ? 'full' + S.rows.length : x))]);
+  const n = S.rows.length;
+  r = issue('full-1', 'req-1'); assert.ok(r.ok, r.error);
+  assert.equal(S.rows.length, n + 1); assert.equal(S.max, 1500); assert.ok(L.max > 1000, 'the Log grows too');
+  // the answer got lost and the app sends the same request again: same answer, no second row
+  const again = issue('full-1', 'req-1'); assert.ok(again.ok && again.again, again.error); assert.equal(S.rows.length, n + 1);
+  // everything is in the Sheet before the lock is given back
+  assert.deepEqual(env.order.slice(-2), ['flush', 'release']);
+  // a write that breaks in the middle (receipt saved, stock refused) is taken back completely
+  const R = grids.get('Receipts'), keep = R.rows.length, poRow = () => JSON.stringify(grids.get('PurchaseOrders').rows);
+  grids.get('PurchaseOrders').rows[1][grids.get('PurchaseOrders').rows[0].indexOf('Status')] = 'Sent to Vendor';
+  const before = poRow(), many = S.obj, real = many.getRange;
+  S.obj = new Proxy(many, { get: (t, p) => (p === 'getRange' ? (a, ...x) => { if (a > n + 1) throw new Error('quota'); return real(a, ...x); } : t[p]) });
+  const rec = (id) => [up('receipts', { id, type: 'Invoice', poId: 'p1', vendorId: 'V2', invoiceNo: 'B1', invoiceDate: '2026-10-13', receivedDate: '2026-10-13', subtotal: 12530, taxTotal: 2255.4, grandTotal: 14785.4, advanceAdjusted: 0, payable: 14785.4, dueDate: '2026-11-13', accepted: false }),
+    up('stock', { id: id + ':I1', date: '2026-10-13', itemId: 'I1', type: 'IN', qty: 7, price: 1790, taxRate: 18, receiptId: id })];
+  r = post({ action: 'commit', token: store, name: 'receipt.create', ops: rec('rx') });
+  assert.equal(r.ok, false); assert.match(r.error, /quota/); assert.equal(R.rows.length, keep, 'no receipt without its stock'); assert.equal(poRow(), before);
+  S.obj = many;
+  r = post({ action: 'commit', token: store, name: 'receipt.create', ops: rec('rx') }); assert.ok(r.ok, r.error);
+}
+{ // somebody sorts a tab between reading and writing: the right row is changed all the same
+  const e = makeEnv(), H = vm.runInContext('host', e.ctx);
+  vm.runInContext('setup()', e.ctx);
+  const V = e.grids.get('Vendors'), h = V.rows[0], name = h.indexOf('Vendor Name'), id = h.indexOf('Vendor ID');
+  for (const x of ['A', 'B', 'C']) { const row = h.map(() => ''); row[id] = 'V' + x; row[name] = 'Vendor ' + x; V.rows.push(row); }
+  const was = (value) => ({ header: 'Vendor ID', value }), names = () => V.rows.slice(1).map(x => x[id] + '=' + x[name]).join();
+  V.rows = [h, ...V.rows.slice(1).reverse()];
+  H.update('Vendors', 2, { 'Vendor Name': 'First' }, was('VA')); assert.equal(names(), 'VC=Vendor C,VB=Vendor B,VA=First');
+  H.updateMany('Vendors', [{ idx: 2, row: { 'Vendor Name': 'One' }, was: was('VA') }, { idx: 3, row: { 'Vendor Name': 'Two' }, was: was('VB') }]); assert.equal(names(), 'VC=Vendor C,VB=Two,VA=One');
+  H.remove('Vendors', 2, was('VA')); assert.equal(names(), 'VC=Vendor C,VB=Two');
+  assert.throws(() => H.update('Vendors', 2, { 'Vendor Name': 'x' }, was('VZ')), /changed at the same moment/);
+  console.log('Full tabs, repeated requests, undo and sorted tabs passed');
+}
+
 // ---- speed: number of calls into the Sheets API per request (each one is a network round trip on Google's side)
 {
   const measure = (fn) => { const n0 = calls.n; fn(); return calls.n - n0; };
@@ -177,6 +218,6 @@ console.log('Code.gs smoke test passed (one spreadsheet, 12 tabs, setup, passwor
   const nPoSave = measure(() => post({ action: 'commit', token: buyer, name: 'po.save', note: 'x', ops: [up('pos', { id: 'p9', vendorId: 'V2', terms: 'x', advanceRequired: false, advanceAmount: 0, expectedDate: '2026-12-01', status: 'Draft', advanceStatus: 'Not Required', route: '', step: 0, date: '2026-10-12' }), up('poLines', { id: 'p9:I1', poId: 'p9', itemId: 'I1', qty: 5, price: 1790 })] }));
   const nLogin = measure(() => post({ action: 'login', loginId: 'buyer', password: 'pass-buyer' }));
   console.log(`Sheets calls: bootstrap ${nBoot}, PO save ${nPoSave}, login ${nLogin}`);
-  assert.ok(nBoot <= 26, 'bootstrap reads each tab once: ' + nBoot);
-  assert.ok(nPoSave <= 28, 'a PO save stays cheap: ' + nPoSave);
+  assert.ok(nBoot <= 28, 'bootstrap reads each tab once: ' + nBoot);
+  assert.ok(nPoSave <= 34, 'a PO save stays cheap: ' + nPoSave);
 }

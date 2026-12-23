@@ -34,6 +34,7 @@ export function createMemHost(persist?: Persist, now: () => string = () => new D
       s.rows.forEach(r => { if (from in r) { r[to] = r[from]; delete r[from]; } });
       save();
     },
+    findRows(name, header, value) { return this.read(name).filter(r => String(r[header] ?? '') === value); },
     withLock: fn => fn(),
     cacheGet(k) { const c = cache.get(k); if (!c || c.exp < Date.now()) { cache.delete(k); return null; } return c.v; },
     cachePut(k, v, ttl) { cache.set(k, { v, exp: Date.now() + ttl * 1000 }); },

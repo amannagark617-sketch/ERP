@@ -1,9 +1,9 @@
 import { ReactNode, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { CircleAlert, CircleCheck, Search, X } from 'lucide-react';
 import { fmtDate, inr, num, today } from './utils';
-import { actions, fetchFile, uploadFile, useAuth, useStore } from './store';
+import { actions, fetchFile, loadFullHistory, uploadFile, useAuth, useSnap, useStore } from './store';
 import { poValue, stockOnHand } from './domain';
-import type { PurchaseOrder } from './types';
+import type { AppState, PurchaseOrder } from './types';
 
 // ------------------------------------------------------------------ messages & questions
 // Drawn by the app itself: the browser's own alert / prompt boxes are blocked inside embedded previews, so errors and questions got lost there.
@@ -57,6 +57,20 @@ function Dialog({ q }: { q: Question }) {
 /** Run an action (sync or async) and show any error to the user. Resolves true on success. */
 export async function run(fn: () => unknown, done?: string): Promise<boolean> {
   try { await fn(); if (done) toast(done); return true; } catch (e) { toast((e as Error).message, true); return false; }
+}
+
+/** A button that saves: it waits for the answer, so a double tap never saves twice. */
+export function SaveButton({ onClick, children, disabled, className = 'btn primary' }: { onClick: () => unknown; children: ReactNode; disabled?: boolean; className?: string }) {
+  const [busy, setBusy] = useState(false);
+  return <button className={className} disabled={disabled || busy} onClick={async () => { setBusy(true); try { await onClick(); } finally { setBusy(false); } }}>{busy ? 'Saving…' : children}</button>;
+}
+
+/** Older, finished records are loaded only when somebody asks for them. */
+export function Older() {
+  const snap = useSnap();
+  const [busy, setBusy] = useState(false);
+  if (!snap.partial) return null;
+  return <p className="mut small older">Finished work before {fmtDate(snap.cutoff)} is not shown. <button className="btn sm" disabled={busy} onClick={async () => { setBusy(true); await run(loadFullHistory); setBusy(false); }}>{busy ? 'Loading…' : 'Show older'}</button></p>;
 }
 
 export const go = (path: string) => { location.hash = '#' + path; };
@@ -115,17 +129,21 @@ export function Table({ children }: { children: ReactNode }) {
 export function Tabs<T extends string>({ value, onChange, tabs }: { value: T; onChange: (t: T) => void; tabs: { id: T; label: string; count?: number }[] }) {
   return <div className="seg" role="tablist">{tabs.map(t => <button key={t.id} role="tab" aria-selected={value === t.id} className={value === t.id ? 'on' : ''} onClick={() => onChange(t.id)}>{t.label}{t.count ? <span className="pill">{t.count}</span> : null}</button>)}</div>;
 }
-export const SearchBox = ({ value, onChange, placeholder }: { value: string; onChange: (v: string) => void; placeholder: string }) => (
-  <div className="search"><Search size={18} /><input type="search" aria-label={placeholder} placeholder={placeholder} value={value} onChange={e => onChange(e.target.value)} /></div>
+export const SearchBox = ({ value, onChange, placeholder, onEnter }: { value: string; onChange: (v: string) => void; placeholder: string; onEnter?: () => void }) => (
+  <div className="search"><Search size={18} /><input type="search" aria-label={placeholder} placeholder={placeholder} value={value} onChange={e => onChange(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') onEnter?.(); }} /></div>
 );
 
+/** Items whose name, code or category contains every typed word. */
+export const findItems = (s: AppState, q: string, inStock?: boolean) => {
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  return s.items.filter(i => i.active && words.every(w => `${i.name} ${i.code ?? ''} ${i.category}`.toLowerCase().includes(w)) && (!inStock || stockOnHand(s, i.id) > 0)).slice(0, 40);
+};
 /** Find an item by typing part of its name or code (a drop-down with a thousand items is unusable). */
 export function ItemPicker({ onPick, inStock, placeholder = 'Type an item name or code…', clear = true, value = '' }: { onPick: (id: string) => void; inStock?: boolean; placeholder?: string; clear?: boolean; value?: string }) {
   const s = useStore();
   const [q, setQ] = useState(value), [open, setOpen] = useState(false), [hi, setHi] = useState(0);
   const id = useId();
-  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const list = !open ? [] : s.items.filter(i => i.active && words.every(w => `${i.name} ${i.code ?? ''} ${i.category}`.toLowerCase().includes(w)) && (!inStock || stockOnHand(s, i.id) > 0)).slice(0, 40);
+  const list = open ? findItems(s, q, inStock) : [];
   const pick = (k: number) => { const i = list[k]; if (!i) return; onPick(i.id); setQ(clear ? '' : i.name); setOpen(false); };
   return (
     <div className="pick">
@@ -187,7 +205,7 @@ export function PayForm({ max, defaultAmount, requireShot, extra, folder, onSubm
   const [busy, setBusy] = useState(false);
   return (
     <div className="payform">
-      <Field label="Amount paid" hint={max !== undefined ? `Balance ${inr(max)}` : undefined}>
+      <Field label="Amount paid" hint={max !== undefined ? `Up to ${inr(max)}` : undefined}>
         <input type="number" min={0} step="0.01" value={amount} onChange={e => setAmount(+e.target.value)} />
       </Field>
       <Field label="Payment date"><DateInput value={date} onChange={setDate} /></Field>
@@ -196,6 +214,7 @@ export function PayForm({ max, defaultAmount, requireShot, extra, folder, onSubm
       <div className="row">
         <button className="btn primary" disabled={busy} onClick={async () => {
           if (requireShot && !file) { toast('Attach the payment screenshot', true); return; }
+          if (!(amount > 0) || (max !== undefined && amount > max + 0.005)) { toast(max !== undefined ? `Enter an amount up to ${inr(max)}` : 'Enter the amount', true); return; }
           setBusy(true);
           try {
             const fileId = await uploadFile(file, folder);

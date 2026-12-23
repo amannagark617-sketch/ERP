@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { actions, useAuth, useStore } from '../store';
-import { approvalRoute, itemOf, offersFor, orderNow, poValue, vendorOf } from '../domain';
+import { approvalRoute, expectedIn, itemOf, offersFor, orderNow, poValue, vendorOf } from '../domain';
 import { Card, DateInput, Field, PageHead, SearchBox, go, run, Table } from '../ui';
-import { addDays, inr, today } from '../utils';
+import { inr, uid } from '../utils';
 import { PoLine } from '../types';
 import { QtyHelp } from '../QtyHelp';
 import { otherUnit, parsePack } from '../shared/pack';
@@ -24,7 +24,8 @@ export default function PoForm({ id, vendor: startVendor }: { id?: string; vendo
   const [terms, setTerms] = useState(existing?.terms ?? '');
   const [adv, setAdv] = useState(existing?.advanceRequired ?? false);
   const [advAmt, setAdvAmt] = useState(existing?.advanceAmount ?? 0);
-  const [expected, setExpected] = useState(existing?.expectedDate ?? addDays(today(), 14));
+  const [expected, setExpected] = useState(existing?.expectedDate ?? ''); // '' = worked out from the items' lead times
+  const [newId] = useState(uid), [busy, setBusy] = useState(false);
 
   if (!can('po.save')) return <div className="note">Your role is not allowed to create or edit POs.</div>;
   if (existing && existing.status !== 'Draft' && existing.status !== 'Rejected') return <div className="warn">This PO can no longer be edited.</div>;
@@ -32,10 +33,13 @@ export default function PoForm({ id, vendor: startVendor }: { id?: string; vendo
   const vendor = vendorOf(s, vendorId);
   const lines: PoLine[] = (vendor?.items ?? []).filter(i => qty[stockKey(i.itemId, i.brand)] > 0).map(i => ({ itemId: i.itemId, brand: i.brand, qty: qty[stockKey(i.itemId, i.brand)], price: i.price }));
   const total = poValue({ lines } as never);
-  const input = () => ({ id, vendorId, lines, terms, advanceRequired: adv, advanceAmount: advAmt, expectedDate: expected });
+  const due = expected || expectedIn(s, lines.map(l => l.itemId));
+  const input = () => ({ id, vendorId, lines, terms, advanceRequired: adv, advanceAmount: advAmt, expectedDate: due });
   const save = async (submit: boolean) => {
-    let newId = '';
-    if (await run(async () => { newId = await actions.savePO(input(), submit); })) go(`/pos/${newId}`);
+    setBusy(true);
+    const ok = await run(() => actions.savePO(input(), submit, newId));
+    setBusy(false);
+    if (ok) go(`/pos/${id ?? newId}`);
   };
 
   return (
@@ -50,14 +54,14 @@ export default function PoForm({ id, vendor: startVendor }: { id?: string; vendo
               {s.vendors.filter(v => v.active || v.id === vendorId).map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
             </select>
           </Field>
-          <Field label="Expected delivery date"><DateInput value={expected} onChange={setExpected} /></Field>
+          <Field label="Expected delivery date"><DateInput value={due} onChange={setExpected} /></Field>
         </div>
         {vendor && <p className="mut">Contact: {vendor.contact} · {vendor.email} · WhatsApp {vendor.whatsapp} · Terms {vendor.paymentTermsDays} days{vendor.msme ? ` · MSME ${vendor.msmeType} (${vendor.udyamNo || 'Udyam no. missing'})` : ''}</p>}
       </Card>
       <Card title="Items" actions={vendor && vendor.items.length > 8 ? <SearchBox value={q} onChange={setQ} placeholder="Search items" /> : undefined}>
         {!vendor ? <p className="empty">Select a vendor to see its items and prices.</p> : (
           <Table><table>
-            <thead><tr><th>Item</th><th>Brand</th><th className="r">Price</th><th>Cheaper elsewhere</th><th className="r">Quantity</th><th className="r">Amount</th></tr></thead>
+            <thead><tr><th>Item</th><th>Brand</th><th className="r">Price</th><th>Cheaper at</th><th className="r">Quantity</th><th className="r">Amount</th></tr></thead>
             <tbody>{vendor.items.filter(vi => itemOf(s, vi.itemId)?.active !== false && (!q || (itemOf(s, vi.itemId)?.name ?? '').toLowerCase().includes(q.toLowerCase()) || qty[stockKey(vi.itemId, vi.brand)] > 0)).map(vi => {
               const cheaper = offersFor(s, vi.itemId).find(o => o.vendor.id !== vendor.id && sameBrand(o.brand, vi.brand) && o.price < vi.price);
               const k = stockKey(vi.itemId, vi.brand);
@@ -66,7 +70,7 @@ export default function PoForm({ id, vendor: startVendor }: { id?: string; vendo
                 <td>{itemOf(s, vi.itemId)?.name} <span className="mut">/{itemOf(s, vi.itemId)?.unit}</span></td>
                 <td>{vi.brand || <span className="mut">—</span>}</td>
                 <td className="r">{inr(vi.price)}</td>
-                <td className="mut">{cheaper ? <span className="bad">{inr(cheaper.price)} at {cheaper.vendor.name}</span> : '—'}</td>
+                <td className="mut">{cheaper ? <span className="bad">{cheaper.vendor.name} {inr(cheaper.price)}</span> : ''}</td>
                 <td className="r"><input className="n" type="number" min={0} step="any" inputMode="decimal" aria-label={`Quantity ${itemOf(s, vi.itemId)?.name}`} value={qty[k] ?? ''} onChange={e => setQty({ ...qty, [k]: +e.target.value })} /> <QtyHelp item={itemOf(s, vi.itemId)} onQty={q => setQty({ ...qty, [k]: q })} />{qty[k] > 0 && <div className="mut small">{otherUnit(parsePack(itemOf(s, vi.itemId)?.pack, itemOf(s, vi.itemId)?.unit ?? ''), qty[k])}</div>}</td>
                 <td className="r">{inr((qty[k] || 0) * vi.price)}</td>
               </tr>
@@ -87,8 +91,8 @@ export default function PoForm({ id, vendor: startVendor }: { id?: string; vendo
       </Card>
       <div className="savebar">
         <span>{lines.length} item{lines.length === 1 ? '' : 's'} · <b>{inr(total)}</b></span>
-        <button className="btn primary end" onClick={() => save(true)}>Submit for approval</button>
-        <button className="btn" onClick={() => save(false)}>Save as draft</button>
+        <button className="btn primary end" disabled={busy || !lines.length} onClick={() => save(true)}>{busy ? 'Saving…' : 'Submit for approval'}</button>
+        <button className="btn" disabled={busy || !lines.length} onClick={() => save(false)}>Save as draft</button>
         <button className="btn" onClick={() => go(existing ? `/pos/${existing.id}` : '/pos')}>Cancel</button>
       </div>
     </>

@@ -96,7 +96,7 @@ var host = {
     var w = sh.getLastColumn();
     return (c[name] = w < 1 ? [] : sh.getRange(1, 1, 1, w).getValues()[0].map(String));
   },
-  _forget: function () { host._shCache = {}; host._hdrCache = {}; host._lastRow = {}; },
+  _forget: function () { host._shCache = {}; host._hdrCache = {}; host._lastRow = {}; host._maxRows = {}; },
 
   read: function (name) {
     var sh = host._sh(name);
@@ -122,9 +122,29 @@ var host = {
   },
 
   // New row: ONE call (headers are remembered). Existing row: read it, change the known columns, write it back (two calls).
-  _write: function (name, rowIdx, row, isNew) {
+  // A tab has a fixed number of rows (1,000 in a new one). Writing below the last one fails, so rows are added in time.
+  _room: function (name, lastIdx) {
+    var sh = host._sh(name), m = (host._maxRows = host._maxRows || {});
+    if (m[name] === undefined) m[name] = sh.getMaxRows();
+    if (lastIdx <= m[name]) return;
+    var add = Math.max(500, lastIdx - m[name]);
+    sh.insertRowsAfter(m[name], add);
+    m[name] += add;
+  },
+  // Where the row is NOW: somebody may have sorted the tab or deleted a line since it was read.
+  _where: function (name, was) {
+    var sh = host._sh(name), c = host._hdr(name).indexOf(was.header) + 1, n = sh.getLastRow();
+    var ids = c > 0 && n > 1 && was.value ? sh.getRange(2, c, n - 1, 1).getValues() : [], hit = [];
+    for (var i = 0; i < ids.length; i++) if (String(ids[i][0]).trim() === was.value) hit.push(i + 2);
+    if (hit.length !== 1) throw new Error('The ' + name + ' tab was changed at the same moment. Nothing was saved, please try again.');
+    return hit[0];
+  },
+  _write: function (name, rowIdx, row, isNew, was) {
     var sh = host._sh(name), headers = host._hdr(name);
+    if (isNew) host._room(name, rowIdx);
     var cur = isNew ? headers.map(function () { return ''; }) : sh.getRange(rowIdx, 1, 1, headers.length).getValues()[0];
+    var k = was ? headers.indexOf(was.header) : -1;
+    if (k >= 0 && String(cur[k]).trim() !== was.value) { rowIdx = host._where(name, was); cur = sh.getRange(rowIdx, 1, 1, headers.length).getValues()[0]; }
     headers.forEach(function (h, j) { if (h && Object.prototype.hasOwnProperty.call(row, h)) cur[j] = row[h]; });
     sh.getRange(rowIdx, 1, 1, headers.length).setValues([cur]);
   },
@@ -142,8 +162,7 @@ var host = {
     var lr = (host._lastRow = host._lastRow || {});
     if (lr[name] === undefined) lr[name] = Math.max(sh.getLastRow(), 1);
     var first = lr[name] + 1;
-    var need = first + rows.length - 1 - sh.getMaxRows();
-    if (need > 0) sh.insertRowsAfter(sh.getMaxRows(), need);
+    host._room(name, first + rows.length - 1);
     sh.getRange(first, 1, rows.length, headers.length).setValues(rows.map(function (row) {
       return headers.map(function (h) { return h && Object.prototype.hasOwnProperty.call(row, h) ? row[h] : ''; });
     }));
@@ -153,8 +172,13 @@ var host = {
   // Several changed rows: one read, then only writes (Google groups consecutive writes by itself)
   updateMany: function (name, rows) {
     var sh = host._sh(name), headers = host._hdr(name);
+    if (!rows.length) return;
     var top = rows.reduce(function (m, r) { return Math.min(m, r.idx); }, Infinity), end = rows.reduce(function (m, r) { return Math.max(m, r.idx); }, 0);
     var block = sh.getRange(top, 1, end - top + 1, headers.length).getValues();
+    for (var x = 0; x < rows.length; x++) { // the tab was sorted meanwhile: find every row again, one by one
+      var w = rows[x].was, k = w ? headers.indexOf(w.header) : -1;
+      if (k >= 0 && String(block[rows[x].idx - top][k]).trim() !== w.value) { rows.forEach(function (r) { host._write(name, r.idx, r.row, false, r.was); }); return; }
+    }
     rows.forEach(function (r) {
       var cur = block[r.idx - top];
       headers.forEach(function (h, j) { if (h && Object.prototype.hasOwnProperty.call(r.row, h)) cur[j] = r.row[h]; });
@@ -168,8 +192,31 @@ var host = {
       i = j + 1;
     }
   },
-  update: function (name, idx, row) { host._write(name, idx, row, false); },
-  remove: function (name, idx) { host._sh(name).deleteRow(idx); host._forget(); },
+  update: function (name, idx, row, was) { host._write(name, idx, row, false, was); },
+  remove: function (name, idx, was) {
+    var sh = host._sh(name), c = was ? host._hdr(name).indexOf(was.header) + 1 : 0;
+    if (c > 0 && String(sh.getRange(idx, c).getValues()[0][0]).trim() !== was.value) idx = host._where(name, was);
+    if (sh.getMaxRows() <= 2) sh.insertRowsAfter(sh.getMaxRows(), 100); // the only free row of a tab cannot be deleted
+    sh.deleteRow(idx); host._forget();
+  },
+  // Rows with one value in one column: reads that column, then just the rows that match (the Log grows for years)
+  findRows: function (name, header, value) {
+    var sh = host._sh(name), headers = host._hdr(name), c = headers.indexOf(header) + 1, n = sh.getLastRow(), out = [];
+    if (c < 1 || n < 2 || !value) return out;
+    var col = sh.getRange(2, c, n - 1, 1).getValues(), hits = [];
+    for (var i = 0; i < col.length; i++) if (String(col[i][0]) === value) hits.push(i + 2);
+    for (var a = 0; a < hits.length;) { // neighbours are read together
+      var b = a;
+      while (b + 1 < hits.length && hits[b + 1] === hits[b] + 1) b++;
+      sh.getRange(hits[a], 1, b - a + 1, headers.length).getValues().forEach(function (v) {
+        var o = {};
+        headers.forEach(function (h, j) { if (h) o[h] = v[j]; });
+        out.push(o);
+      });
+      a = b + 1;
+    }
+    return out;
+  },
   renameHeader: function (name, from, to) {
     host._forget();
     var sh = _ss().getSheetByName(name);
@@ -182,7 +229,8 @@ var host = {
   withLock: function (fn) {
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
-    try { return fn(); } finally { lock.releaseLock(); }
+    // Google keeps writes back for a while: they must be in the Sheet before the next person's save may start
+    try { host._forget(); return fn(); } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
   },
 
   cacheGet: function (k) { return CacheService.getScriptCache().get(k); },
@@ -227,15 +275,19 @@ function doGet() { return _json({ ok: true, app: 'Little Nap ERP API', hint: 'Us
 /** Run this ONCE from the editor. Safe to run again later (adds missing tabs/columns, never overwrites data). */
 function setup() {
   host._forget();
-  var msg = Core.setup(host);
+  var isNew = !_ss().getSheetByName('Vendors');
+  if (!isNew) { try { backupNow(); } catch (e) { Logger.log('No backup before setup: ' + e); } } // a copy of everything first
+  var msg = host.withLock(function () { return Core.setup(host); });
   var ss = _ss();
   var s1 = ss.getSheetByName('Sheet1'); // tidy: remove the empty default tab
   if (s1 && ss.getSheets().length > 1 && s1.getLastRow() === 0) ss.deleteSheet(s1);
   var out = msg + '\n\nYour spreadsheet:\n' + ss.getUrl() +
-    '\n\nNEXT: open the Users tab and type a password for the "admin" row. Then Deploy > New deployment > Web app.' +
-    '\nAlso run installBackup() once to get an automatic monthly backup copy in your Drive.';
+    (isNew ? '\n\nNEXT: open the Users tab and type a password for the "admin" row. Then Deploy > New deployment > Web app.'
+      : '\n\nNEXT: Deploy > Manage deployments > Edit (pencil) > Version: New version > Deploy.');
+  try { _backupEveryNight(); } catch (e) { out += '\n\nThe nightly backup could not be switched on. Run installBackup once.'; }
   Logger.log(out);
-  try { SpreadsheetApp.getUi().alert(out); } catch (e) { /* not run from a Sheet window */ }
+  // a small message in the Sheet; a pop-up there would keep the script waiting (it looked frozen)
+  try { ss.toast('Setup is finished.', 'Little Nap', 20); } catch (e) { /* not run from a Sheet window */ }
   return out;
 }
 
@@ -244,6 +296,7 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('Little Nap')
     .addItem('Check for mistakes', 'checkSheet')
     .addItem('Tidy up tabs and drop-downs', 'tidySheet')
+    .addItem('Back up now', 'backupFromMenu')
     .addToUi();
 }
 /** Completes rows typed by hand and lists anything the app cannot understand. */
@@ -255,31 +308,46 @@ function checkSheet() {
   return msg;
 }
 /** Puts the drop-downs, notes and hidden technical columns back. Your data is not changed. */
-function tidySheet() { host._forget(); Core.tidy(host); }
+function tidySheet() { host._forget(); host.withLock(function () { Core.tidy(host); }); }
 
 // ---------------------------------------------------------------- automatic backups
-var BACKUP_KEEP = 12;     // how many monthly copies to keep
+var BACKUP_KEEP = 30;          // how many of the newest copies to keep
+var BACKUP_MONTHS = 12;        // and the first copy of each of the last 12 months
 var BACKUP_FOLDER = 'Little Nap ERP Backups';
 
-/** Copies the whole spreadsheet into a Drive folder and deletes copies older than the last BACKUP_KEEP. */
+/** Copies the whole spreadsheet into a Drive folder and throws away copies that are no longer needed. */
 function backupNow() {
   var file = DriveApp.getFileById(_ss().getId());
   var it = DriveApp.getFoldersByName(BACKUP_FOLDER);
   var folder = it.hasNext() ? it.next() : DriveApp.createFolder(BACKUP_FOLDER);
-  var stamp = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+  var stamp = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'dd-MMM-yyyy HH.mm');
   file.makeCopy(file.getName() + ' - backup ' + stamp, folder);
   var files = [], f = folder.getFiles();
   while (f.hasNext()) files.push(f.next());
   files.sort(function (a, b) { return b.getDateCreated() - a.getDateCreated(); });
-  for (var i = BACKUP_KEEP; i < files.length; i++) files[i].setTrashed(true);
+  var first = {}, months = [];
+  files.forEach(function (x, n) { // newest first, so the last one seen of a month is its first copy
+    var m = Utilities.formatDate(x.getDateCreated(), 'Asia/Kolkata', 'yyyy-MM');
+    if (months.indexOf(m) < 0) months.push(m);
+    first[m] = n;
+  });
+  var keep = months.slice(0, BACKUP_MONTHS).map(function (m) { return first[m]; });
+  for (var i = BACKUP_KEEP; i < files.length; i++) if (keep.indexOf(i) < 0) files[i].setTrashed(true);
+}
+function backupFromMenu() {
+  backupNow();
+  try { _ss().toast('A copy is in the Drive folder "' + BACKUP_FOLDER + '".', 'Backup made', 15); } catch (e) { /* no window */ }
+}
+function _backupEveryNight() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'backupNow') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('backupNow').timeBased().everyDays(1).atHour(2).create();
 }
 
-/** Run once: makes a backup on the 1st of every month. */
+/** Switches the nightly backup on (setup does this too) and makes a copy now. */
 function installBackup() {
-  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'backupNow') ScriptApp.deleteTrigger(t); });
-  ScriptApp.newTrigger('backupNow').timeBased().onMonthDay(1).atHour(3).create();
+  _backupEveryNight();
   backupNow();
-  Logger.log('Backup installed: a copy is made on the 1st of every month into the Drive folder "' + BACKUP_FOLDER + '" (last ' + BACKUP_KEEP + ' kept). First copy made now.');
+  Logger.log('Backup installed: a copy is made every night into the Drive folder "' + BACKUP_FOLDER + '" (the last ' + BACKUP_KEEP + ' and one for each month are kept). First copy made now.');
 }
 
 // ---------------------------------------------------------------- sample data (optional)

@@ -1,7 +1,8 @@
 import { Fragment, useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
 import { useAuth, useSnap, useStore } from '../store';
-import { brandsInStock, fifo, fifoKeys, fifoValue, FifoResult, itemOf, ledger, offersFor, onOrder, orderNow, planned, stockOnHand } from '../domain';
+import { brandsInStock, fifo, fifoKeys, fifoValue, FifoResult, itemOf, ledger, offersFor, onOrder, orderNow, planned, stockOnHand, toOrder as toOrderList } from '../domain';
+import { resolveScan } from '../scan';
 import { BANDS, Band, idleDays, levelOf } from '../levels';
 import { otherUnit, parsePack } from '../shared/pack';
 import { brandLabel, normBrand } from '../shared/keys';
@@ -19,7 +20,7 @@ type Tab = 'hand' | 'issue' | 'count' | 'order' | 'reports' | 'labels';
 export default function Stock({ tab }: { tab?: string }) {
   const s = useStore();
   const { can } = useAuth();
-  const toOrder = useMemo(() => s.items.filter(i => i.active && orderNow(s, i) > 0).length, [s]);
+  const toOrder = toOrderList(s).length;
   const tabs = ([
     { id: 'hand', label: 'On hand' },
     can('stock.issue') && { id: 'issue', label: 'Issue' },
@@ -58,7 +59,10 @@ function OnHand() {
   const inGroup = rows.filter(r => !group || r.i.group === group);
   const value = inGroup.reduce((a, r) => a + r.v.value, 0);
   const count = (b: (r: (typeof rows)[number]) => boolean) => inGroup.filter(b).length;
-  const isLow = (r: (typeof rows)[number]) => r.l.band === 'low' || r.l.band === 'out';
+  const due = useMemo(() => new Set(toOrderList(s)), [s]);
+  const isLow = (r: (typeof rows)[number]) => due.has(r.i);
+  // a scanned label opens that item
+  const enter = () => { const h = resolveScan(s, q)[0]; if (h) { setQ(s.items.find(i => i.id === h.itemId)!.name); setGroup(''); setCat(''); setShow(''); setOpen(h.itemId); } };
   const list = inGroup.filter(r => (!cat || r.i.category === cat) && (!q || matches(r.i, q))
     && (!show || (show === 'low' ? isLow(r) : show === 'stock' ? r.have > 0 : r.l.band === show)));
   const pick = (v: typeof show) => { setShow(show === v ? '' : v); setLimit(50); };
@@ -66,7 +70,7 @@ function OnHand() {
   return (
     <>
       <div className="grid">
-        <Stat label="Stock value (FIFO)" value={inr0(value)} sub={`${num(count(r => r.have > 0))} of ${num(inGroup.length)} items in stock`} on={show === 'stock'} onClick={() => pick('stock')} />
+        <Stat label="Stock value" value={inr0(value)} sub={`${num(count(r => r.have > 0))} of ${num(inGroup.length)} items in stock`} on={show === 'stock'} onClick={() => pick('stock')} />
         <Stat label="Order now" value={count(isLow)} tone={count(isLow) ? 'red' : 'green'} on={show === 'low'} onClick={() => pick('low')} />
         <Stat label="Running down" value={count(r => r.l.band === 'mid')} tone="amber" on={show === 'mid'} onClick={() => pick('mid')} />
         <Stat label="Too much" value={count(r => r.l.band === 'excess')} tone="purple" on={show === 'excess'} onClick={() => pick('excess')} />
@@ -77,7 +81,7 @@ function OnHand() {
       })}</div>}
       <Card>
         <div className="toolbar">
-          <SearchBox value={q} onChange={v => { setQ(v); setLimit(50); }} placeholder="Search name or code" />
+          <SearchBox value={q} onChange={v => { setQ(v); setLimit(50); }} onEnter={enter} placeholder="Search or scan" />
           <select aria-label="Category" value={cat} onChange={e => { setCat(e.target.value); setLimit(50); }}><option value="">All categories</option>{categoriesOf(s, group).map(c => <option key={c}>{c}</option>)}</select>
           <button className="btn end" onClick={() => downloadCsv('Stock on hand', [['Item Code', 'Item Name', 'Group', 'Category', 'Unit', 'On hand', 'FIFO value', 'On order', 'Level', 'Max level', 'Days left'],
             ...list.map(r => [r.i.code, r.i.name, r.i.group, r.i.category, r.i.unit, r.have, r.v.value, onOrder(s, r.i.id), BANDS[r.l.band].label, r.l.max || '', r.l.days])])}><Download size={17} />Excel</button>
@@ -90,7 +94,7 @@ function OnHand() {
                 <tr className="click" onClick={() => setOpen(open === i.id ? '' : i.id)}>
                   <td><button className="linkish" aria-expanded={open === i.id}>{i.name}</button><div className="mut small">{[i.code, i.category].filter(Boolean).join(' · ')}</div></td>
                   <td className="r nw"><span><b>{num(have)}</b> {i.unit}{i.pack && <span className="mut small blk">{otherUnit(parsePack(i.pack, i.unit), have)}</span>}</span></td>
-                  <td><LevelBar l={l} have={have} /></td>
+                  <td><LevelBar l={l} have={have} covered={!due.has(i)} /></td>
                   <td className="r">{onOrder(s, i.id) ? num(onOrder(s, i.id)) : ''}</td>
                   <td className="r nw"><Money v={v} /></td>
                 </tr>
@@ -105,10 +109,10 @@ function OnHand() {
   );
 }
 
-function LevelBar({ l, have }: { l: ReturnType<typeof levelOf>; have: number }) {
+function LevelBar({ l, have, covered }: { l: ReturnType<typeof levelOf>; have: number; covered: boolean }) {
   if (l.band === 'none') return <span className="mut small">{have > 0 ? 'No level set' : 'Not in stock'}</span>;
   const b = BANDS[l.band];
-  return <div className="lvl"><div className={'bar ' + b.tone}><i style={{ width: `${Math.max(3, Math.min(100, l.pct ?? (l.band === 'ok' ? 100 : 20)))}%` }} /></div><span className="small">{b.label}{l.days !== null && have > 0 ? ` · ${num(l.days)} days left` : ''}</span></div>;
+  return <div className="lvl"><div className={'bar ' + b.tone}>{have > 0 && <i style={{ width: `${Math.max(3, Math.min(100, l.pct ?? (l.band === 'ok' ? 100 : 20)))}%` }} />}</div><span className="small">{covered && l.band === 'low' ? 'Low, on order' : covered && l.band === 'out' ? 'Out, on order' : b.label}{l.days !== null && have > 0 ? ` · ${num(l.days)} days left` : ''}</span></div>;
 }
 
 /** Everything about one item in one place: levels, FIFO batches still on the shelf, and its movements. */

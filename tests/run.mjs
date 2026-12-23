@@ -294,6 +294,8 @@ await test('files: images/pdf only, round-trip, login required', () => {
   assert.equal(call({ action: 'upload', token: T.accounts, name: 'a.exe', mime: 'application/x-msdownload', data: b64 }).ok, false);
   const r = call({ action: 'upload', token: T.accounts, name: 'shot.png', mime: 'image/png', data: b64, folder: 'PO-0001' });
   assert.ok(r.ok, r.error);
+  assert.equal(call({ action: 'file', token: T.accounts, fileId: r.fileId }).code, 'FORBIDDEN', 'a file that belongs to no record is not handed out');
+  const pay = sheetRow('Payments', x => x.Key === 'pob'); host.update('Payments', pay.__row, { 'Screenshot (Drive ID)': r.fileId });
   assert.equal(call({ action: 'file', token: T.accounts, fileId: r.fileId }).base64, b64);
   assert.equal(call({ action: 'file', token: 'bogus', fileId: r.fileId }).ok, false);
 });
@@ -713,6 +715,116 @@ await test('300 rows in one save (count / import)', () => {
   assert.ok(r.ok, r.error); assert.equal(host.read('Items').length, n + 300);
   assert.equal(sheetRow('Items', x => x['Item Name'] === 'Bulk 7')['Daily Use'], 2);
   assert.ok(commit('admin', 'stock.adjust', Array.from({ length: 300 }, (_, i) => up('stock', { id: 'bs' + i, date: TODAY, itemId: 'bulk' + i, type: 'ADJUST', qty: 3, note: 'Opening stock', price: 10 }))).ok);
+});
+
+console.log('found by the review');
+// a system of its own: 1 vendor, 2 items, one PO on its way
+const mini = () => {
+  const h = M.createMemHost(); M.setup(h, M.fixtureUsers());
+  h.append('Vendors', { 'Vendor ID': 'V1', 'Vendor Name': 'Mech', 'Payment Terms (days)': 30, 'Active (Yes/No)': 'Yes' });
+  for (const i of ['I1', 'I2']) { h.append('Items', { 'Item ID': i, 'Item Name': 'Item ' + i, Unit: 'pcs', 'Tax % (blank = standard rate)': '0', 'Active (Yes/No)': 'Yes' }); h.append('Prices', { 'Vendor ID': 'V1', 'Item ID': i, 'Agreed Price (Rs)': 100 }); }
+  const tk = {}; for (const u of ['admin', 'navneet', 'factoryhead', 'accounts', 'inventory']) tk[u] = M.handle(h, { action: 'login', loginId: u, password: u + '123' }).token;
+  const c = (u, name, ops, x = {}) => M.handle(h, { action: 'commit', token: tk[u], name, ops, note: '', ...x });
+  const b = (u = 'admin', all = false) => M.handle(h, { action: 'bootstrap', token: tk[u], all });
+  const row = (t, id) => b('admin', true).data[t].find(x => x.id === id);
+  const po = (id, qty, x = {}) => {
+    const r = c('navneet', 'po.save', [up('pos', { id, vendorId: 'V1', terms: '', advanceRequired: false, advanceAmount: 0, expectedDate: TODAY, status: 'Pending Factory Head', advanceStatus: 'Not Required', route: 'Factory Head', step: 0, date: TODAY, ...x }), up('poLines', { id: id + ':I1', poId: id, itemId: 'I1', qty, price: 100 })]);
+    assert.ok(r.ok, r.error);
+    const a = c('factoryhead', 'po.approve', [up('pos', { id, _v: row('pos', id)._v, status: 'Approved', step: 1, advanceStatus: x.advanceRequired ? 'Requested' : 'Not Required' })]); assert.ok(a.ok, a.error);
+  };
+  const recv = (id, poId, qty, x = {}, who = 'inventory') => c(who, 'receipt.create', [up('receipts', { id, type: 'Invoice', poId, vendorId: 'V1', invoiceNo: 'B-' + id, invoiceDate: TODAY, receivedDate: TODAY, subtotal: qty * 100, taxTotal: 0, grandTotal: qty * 100, advanceAdjusted: 0, payable: qty * 100, dueDate: TODAY, accepted: false, ...x }),
+    up('stock', { id: id + ':I1', date: TODAY, itemId: 'I1', type: 'IN', qty, price: 100, taxRate: 0, receiptId: id }),
+    ...(row('pos', poId).status === 'Approved' ? [up('pos', { id: poId, _v: row('pos', poId)._v, status: 'Sent to Vendor', sentVia: 'Received directly', sentTo: 'Factory', ...(row('pos', poId).advanceStatus === 'Requested' ? { advanceStatus: 'Not Required' } : {}) })] : [])]);
+  const have = (i = 'I1') => b('admin', true).data.stock.filter(s => s.itemId === i).reduce((a, s) => a + (s.type === 'OUT' ? -s.qty : s.qty), 0);
+  return { h, tk, c, b, row, po, recv, have };
+};
+await test('a little extra may be received, much more only by the Admin; the PO itself is never changed', () => {
+  const m = mini(); m.po('p1', 100);
+  assert.match(m.recv('r1', 'p1', 106).error, /more than the pending/);
+  assert.ok(m.recv('r1', 'p1', 105).ok); assert.equal(m.row('poLines', 'p1:I1').qty, 100);
+  assert.match(m.recv('r2', 'p1', 1).error, /more than the pending/); assert.ok(m.recv('r3', 'p1', 50, {}, 'admin').ok); assert.equal(m.have(), 155);
+});
+await test('goods sent back: stock and the bill go down together, never below what is issued or paid', () => {
+  const m = mini(); m.po('p1', 100); assert.ok(m.recv('r1', 'p1', 100).ok);
+  const fix = (qty, x = {}, who = 'inventory') => { const n = qty * 100; return m.c(who, 'receipt.correct', [up('receipts', { id: 'r1', _v: m.row('receipts', 'r1')._v, subtotal: n, taxTotal: 0, grandTotal: n, advanceAdjusted: 0, payable: n, note: 'Damaged', ...x }), up('stock', { id: 'r1:I1', _v: m.row('stock', 'r1:I1')._v, qty })]); };
+  assert.equal(fix(90, {}, 'navneet').code, 'FORBIDDEN'); assert.match(fix(110).error, /only be made smaller/); assert.match(fix(90, { note: '' }).error, /reason/); assert.match(fix(90, { payable: 5 }).error, /Totals/);
+  assert.ok(fix(90).ok, fix(90).error); assert.equal(m.have(), 90); assert.equal(m.row('receipts', 'r1').payable, 9000);
+  assert.ok(m.c('inventory', 'stock.issue', [up('stock', { id: 'o1', date: TODAY, itemId: 'I1', type: 'OUT', qty: 60, toDept: 'Cutting' })]).ok);
+  assert.match(fix(10, { note: 'again' }).error, /Only 30 pcs/);
+  assert.ok(m.c('accounts', 'invoice.accept', [up('receipts', { id: 'r1', _v: m.row('receipts', 'r1')._v, accepted: true, acceptedDate: TODAY })]).ok);
+  assert.match(fix(80, { note: 'more' }).error, /already accepted/);
+  assert.ok(m.c('accounts', 'payment.make', [up('payments', { id: 'y1', kind: 'invoice', poId: 'p1', receiptId: 'r1', amount: 8500, date: TODAY })]).ok);
+  assert.match(fix(80, { note: 'more' }, 'admin').error, /already paid/);
+  // a receipt booked by mistake disappears completely and its invoice number can be used again
+  assert.ok(m.recv('r2', 'p1', 5).ok);
+  const z = m.c('inventory', 'receipt.correct', [up('receipts', { id: 'r2', _v: m.row('receipts', 'r2')._v, type: 'Cancelled', accepted: true, subtotal: 0, taxTotal: 0, grandTotal: 0, payable: 0, note: 'Wrong PO' }), up('stock', { id: 'r2:I1', _v: m.row('stock', 'r2:I1')._v, qty: 0 })]); assert.ok(z.ok, z.error);
+  assert.equal(m.have(), 30); assert.ok(m.recv('r3', 'p1', 5, { invoiceNo: 'B-r2' }).ok);
+});
+await test('a PO whose rest will not come is closed; nothing more can be received', () => {
+  const m = mini(); m.po('p1', 100); assert.ok(m.recv('r1', 'p1', 40).ok);
+  const cl = (who, x = {}) => m.c(who, 'po.close', [up('pos', { id: 'p1', _v: m.row('pos', 'p1')._v, status: 'Closed', ...x })]);
+  assert.equal(cl('inventory').code, 'FORBIDDEN'); assert.match(cl('navneet', { terms: 'x' }).error, /Only closing/); assert.ok(cl('navneet').ok); assert.match(m.recv('r2', 'p1', 5).error, /not open/);
+});
+await test('advance: never above the approved amount, never after the goods and the full bill', () => {
+  const m = mini(), adv = (id, n, who = 'accounts') => m.c(who, 'advance.pay', [up('pos', { id, _v: m.row('pos', id)._v, advanceStatus: 'Advance Paid' }), up('payments', { id: 'a' + id + n, kind: 'advance', poId: id, amount: n, date: TODAY })]);
+  m.po('p1', 100, { advanceRequired: true, advanceAmount: 3000 }); assert.match(adv('p1', 30000).error, /approved advance is Rs 3000/); assert.ok(adv('p1', 3000).ok);
+  m.po('p2', 100, { advanceRequired: true, advanceAmount: 3000 }); assert.ok(m.recv('r2', 'p2', 100).ok, 'goods may come first'); assert.equal(m.row('pos', 'p2').advanceStatus, 'Not Required');
+  assert.equal(adv('p2', 3000).ok, false);
+  const big = m.c('navneet', 'po.save', [up('pos', { id: 'p3', vendorId: 'V1', advanceRequired: true, advanceAmount: 99999, expectedDate: TODAY, status: 'Pending Factory Head', advanceStatus: 'Not Required', route: 'Factory Head', step: 0, date: TODAY }), up('poLines', { id: 'p3:I1', poId: 'p3', itemId: 'I1', qty: 1, price: 100 })]); assert.match(big.error, /more than the PO is worth/);
+});
+await test('freight on the bill is added when Accounts accepts it, and must add up', () => {
+  const m = mini(); m.po('p1', 10); m.recv('r1', 'p1', 10);
+  const acc = x => m.c('accounts', 'invoice.accept', [up('receipts', { id: 'r1', _v: m.row('receipts', 'r1')._v, accepted: true, acceptedDate: TODAY, ...x })]);
+  assert.match(acc({ grandTotal: 5000, payable: 5000 }).error, /add up/); const r = acc({ other: 250, grandTotal: 1250, payable: 1250 }); assert.ok(r.ok, r.error);
+  // advance still held covers the freight too
+  const n = mini(); n.po('p1', 10, { advanceRequired: true, advanceAmount: 1100 });
+  assert.ok(n.c('accounts', 'advance.pay', [up('pos', { id: 'p1', _v: n.row('pos', 'p1')._v, advanceStatus: 'Advance Paid' }), up('payments', { id: 'a1', kind: 'advance', poId: 'p1', amount: 1100, date: TODAY })]).ok);
+  assert.ok(n.recv('r1', 'p1', 10, { advanceAdjusted: 1000, payable: 0 }).ok);
+  const ac = x => n.c('accounts', 'invoice.accept', [up('receipts', { id: 'r1', _v: n.row('receipts', 'r1')._v, accepted: true, acceptedDate: TODAY, other: 250, grandTotal: 1250, ...x })]);
+  assert.match(ac({ payable: 250 }).error, /add up/); const z = ac({ advanceAdjusted: 1100, payable: 150 }); assert.ok(z.ok, z.error);
+});
+await test('lines of a sent PO cannot be changed; a rejected PO takes the new vendor price', () => {
+  const m = mini(); m.po('p1', 10);
+  assert.match(m.c('navneet', 'po.save', [up('poLines', { id: 'p1:I1', _v: m.row('poLines', 'p1:I1')._v, qty: 900 })]).error, /no longer be edited/);
+  assert.match(m.c('navneet', 'po.save', [{ t: 'delete', table: 'poLines', id: 'p1:I1' }]).error, /no longer be edited/);
+  const po = m.h.read('PurchaseOrders')[0]; m.h.update('PurchaseOrders', po.__row, { Status: 'Rejected' }); const p = m.h.read('Prices')[0]; m.h.update('Prices', p.__row, { 'Agreed Price (Rs)': 90 });
+  const s = m.c('navneet', 'po.save', [up('poLines', { id: 'p1:I1', _v: m.row('poLines', 'p1:I1')._v, price: 90 })]); assert.ok(s.ok, s.error); assert.equal(m.row('poLines', 'p1:I1').price, 90);
+});
+await test('returned material: not more than went out, at the cost it went out with', () => {
+  const m = mini(); m.po('p1', 10); m.recv('r1', 'p1', 10);
+  m.c('inventory', 'stock.issue', [up('stock', { id: 'o1', date: TODAY, itemId: 'I1', type: 'OUT', qty: 4, toDept: 'Cutting' })]);
+  const back = (id, qty, x = {}) => m.c('inventory', 'stock.return', [up('stock', { id, date: TODAY, itemId: 'I1', type: 'ADJUST', qty, toDept: 'Cutting', note: 'Returned', ...x })]);
+  assert.match(back('b1', 5).error, /Only 4 pcs/); assert.match(back('b1', 1, { price: 9 }).error, /automatically/); assert.ok(back('b1', 3).ok); assert.match(back('b2', 2).error, /Only 1 pcs/); assert.equal(m.have(), 9);
+});
+await test('years that are not loaded keep their value (oldest price first)', () => {
+  const m = mini();
+  m.h.append('Stock', { Key: 'old1', Date: '2020-01-01', 'Item ID': 'I1', 'Type (IN / OUT / ADJUST)': 'ADJUST', Quantity: 10, Price: 50, Note: 'Opening stock' });
+  m.h.append('Stock', { Key: 'old2', Date: '2020-01-05', 'Item ID': 'I1', 'Type (IN / OUT / ADJUST)': 'ADJUST', Quantity: 10, Price: 70, Note: 'Opening stock' });
+  m.h.append('Stock', { Key: 'old3', Date: '2020-02-01', 'Item ID': 'I1', 'Type (IN / OUT / ADJUST)': 'OUT', Quantity: 12, 'Issued To (Dept / Purpose)': 'Cutting' });
+  const b = m.b(); assert.equal(b.stockBase['I1|'], 8); assert.deepEqual(b.fifoBase['I1|'].b, [['2020-01-05', 8, 70]]); assert.equal(b.fifoBase['I1|'].moved, '2020-02-01');
+});
+await test('the same request twice is booked once; a deleted ID never comes back; a cell edited by hand stays', () => {
+  const m = mini(), ops = [up('stock', { id: 'x1', date: TODAY, itemId: 'I1', type: 'ADJUST', qty: 5, note: 'Opening stock' })];
+  assert.ok(m.c('admin', 'stock.adjust', ops, { rid: 'q1' }).ok); const r = m.c('admin', 'stock.adjust', ops, { rid: 'q1' }); assert.ok(r.again && r.applied.length === 1); assert.equal(m.have(), 5);
+  m.po('p1', 5); const it = m.h.read('Items').find(x => x['Item ID'] === 'I2'); m.h.append('Stock', { Key: 'z', Date: TODAY, 'Item ID': 'I2', 'Type (IN / OUT / ADJUST)': 'ADJUST', Quantity: 9, Note: 'x' }); m.h.remove('Items', it.__row); m.h.append('Items', { 'Item Name': 'New thing', Unit: 'pcs' });
+  assert.equal(m.b().data.items.find(i => i.name === 'New thing').id, 'I3', 'not I2, which still has stock');
+  const v = m.b().data.vendors[0], w = m.h.read('Vendors')[0]; m.h.update('Vendors', w.__row, { City: 'Delhi' }); assert.ok(m.c('admin', 'master.manage', [up('vendors', { id: 'V1', _v: v._v, contact: 'Ravi' })]).ok);
+  assert.equal(m.h.read('Vendors')[0].City, 'Delhi');
+});
+await test('another item picked in a stock row by hand is taken over; words in money cells are reported and stop a payment', () => {
+  const m = mini(); m.c('admin', 'stock.adjust', [up('stock', { id: 'x1', date: TODAY, itemId: 'I1', type: 'ADJUST', qty: 5, note: 'Opening stock' })]);
+  const r = m.h.read('Stock')[0]; m.h.update('Stock', r.__row, { Item: 'Item I2' }); m.b(); assert.equal(m.have('I2'), 5); assert.equal(m.have('I1'), 0);
+  m.po('p1', 10); m.recv('r1', 'p1', 10); m.c('accounts', 'invoice.accept', [up('receipts', { id: 'r1', _v: 1, accepted: true, acceptedDate: TODAY })]);
+  const pay = id => m.c('accounts', 'payment.make', [up('payments', { id, kind: 'invoice', poId: 'p1', receiptId: 'r1', amount: 400, date: TODAY })]);
+  assert.ok(pay('y1').ok, pay('y1').error); const y = m.h.read('Payments')[0]; m.h.update('Payments', y.__row, { [Object.keys(y).find(k => /^Amount/.test(k))]: '400 paid' });
+  assert.match(m.b().issues.join(), /Payments row/); assert.match(pay('y2').error, /must be a number/);
+});
+await test('a unit with stock is fixed; a new password signs the other devices out', () => {
+  const m = mini(); m.c('admin', 'stock.adjust', [up('stock', { id: 'x1', date: TODAY, itemId: 'I1', type: 'ADJUST', qty: 5, note: 'Opening stock' })]);
+  assert.match(m.c('admin', 'master.manage', [up('items', { id: 'I1', _v: m.row('items', 'I1')._v, unit: 'kg' })]).error, /unit cannot change/); assert.ok(m.c('admin', 'master.manage', [up('items', { id: 'I2', _v: m.row('items', 'I2')._v, unit: 'kg' })]).ok);
+  const phone = M.handle(m.h, { action: 'login', loginId: 'inventory', password: 'inventory123' }).token, here = m.tk.inventory;
+  assert.ok(M.handle(m.h, { action: 'changePassword', token: here, oldPassword: 'inventory123', newPassword: 'other-123' }).ok);
+  assert.equal(M.handle(m.h, { action: 'stamp', token: here }).ok, true); assert.equal(M.handle(m.h, { action: 'bootstrap', token: phone }).code, 'AUTH'); assert.equal(M.handle(m.h, { action: 'bootstrap', token: here }).ok, true);
 });
 
 console.log(`\n${passed} passed`);

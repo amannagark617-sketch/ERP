@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { actions, fetchHistory, uploadFile, useAuth, useStore } from '../store';
 import { downloadPdf, makePoPdf } from '../pdf/makePo';
 import {
   advancePaid, displayStatus, invoicesOf, isDelayed, itemName, lineName, outstanding, paidTotal, pendingQty, pendingValue, poValue,
   receiptBalance, receiptPaid, receivedQty, receivedValue, vendorOf,
 } from '../domain';
-import { Badge, Card, Empty, FileLink, Link, PayForm, Stat, go, run, Table } from '../ui';
+import { Badge, Card, Empty, FileLink, Link, Older, PayForm, SaveButton, Stat, ask, go, run, Table, toast } from '../ui';
+import { CorrectReceipt } from './ReceiptForm';
 import { fmtDate, inr } from '../utils';
 import { HistoryEntry } from '../types';
 
@@ -21,13 +22,25 @@ export default function PoDetail({ id }: { id: string }) {
   const version = po?._v;
   // The history lives in the Log tab; fetch it for this PO and again whenever the PO changes.
   useEffect(() => { fetchHistory(id).then(setHistory).catch(() => setHistory([])); }, [id, version]);
-  if (!po) return <p>PO not found (it may be an older, settled PO – use “Load full history” in the top bar). <Link to="/pos">Back to list</Link></p>;
+  const [fix, setFix] = useState('');
+  if (!po) return <Card><p>This PO is not in the list.</p><Older /><Link to="/pos">Back to list</Link></Card>;
   const vendor = vendorOf(s, po.vendorId) ?? ({ name: '(vendor row missing in the Vendors tab)', contact: '', email: '', whatsapp: '', msme: false, msmeType: '', udyamNo: '', gstin: '', city: '' } as NonNullable<ReturnType<typeof vendorOf>>);
   const sent = po.status === 'Sent to Vendor';
   const canApprove = can('po.approve') && po.status === 'Pending ' + role;
   const poText = `Purchase Order ${po.poNo} – Little Nap Recliners\n` +
     po.lines.map(l => `${lineName(s, l)}: ${l.qty} x ${l.price}`).join('\n') + `\nTotal: ${poValue(po)}\nExpected delivery: ${po.expectedDate}\nTerms: ${po.terms}`;
   const queries = po.lines.filter(l => l.queryNote);
+  const phone = vendor.whatsapp.replace(/\D/g, '').replace(/^0+/, ''), wa = (text: string) => `https://wa.me/${phone.length === 10 ? '91' + phone : phone}?text=${encodeURIComponent(text)}`;
+  /** Phone: hand the PDF itself to WhatsApp or the mail app. Computer: download it. */
+  const share = () => run(async () => {
+    const f = await makePoPdf(s, po), file = new File([f.data as BlobPart], f.filename, { type: 'application/pdf' });
+    if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file], text: poText }).catch(e => { if ((e as Error).name !== 'AbortError') throw e; });
+    else { downloadPdf(f.data, f.filename); toast('PDF downloaded. Attach it to your message.'); }
+  });
+  const closeRest = async () => {
+    const r = await ask({ title: `Close ${po.poNo}?`, text: 'Use this when the rest will not come. The items can then be ordered again.', yes: 'Close PO', danger: true, fields: [{ key: 'why', label: 'Reason', required: true }] });
+    if (r) await run(() => actions.closePO(po.id, r.why.trim()), `${po.poNo} closed`);
+  };
   /** Save the exact PDF that goes out (best effort), then record the PO as sent. */
   const markSent = async (via: 'Email' | 'WhatsApp') => {
     setPdfBusy(true);
@@ -50,7 +63,9 @@ export default function PoDetail({ id }: { id: string }) {
             setPdfBusy(true);
             await run(async () => { const f = await makePoPdf(s, po); downloadPdf(f.data, f.filename); });
             setPdfBusy(false);
-          }}>{pdfBusy ? 'Preparing PDF…' : po.status === 'Approved' || sent ? '⬇ Download PO (PDF)' : '⬇ Download draft PDF'}</button>
+          }}>{pdfBusy ? 'Preparing PDF…' : po.status === 'Approved' || po.status === 'Closed' || sent ? 'Download PDF' : 'Download draft PDF'}</button>
+          {can('po.send') && isDelayed(s, po) && phone && <a className="btn" target="_blank" rel="noreferrer" href={wa(`${po.poNo}: delivery was expected on ${fmtDate(po.expectedDate)}. Still pending:\n${po.lines.filter(l => pendingQty(s, po, l) > 0).map(l => `${lineName(s, l)}: ${pendingQty(s, po, l)}`).join('\n')}\nPlease confirm the delivery date.\nLittle Nap Recliners`)}>Remind vendor</a>}
+          {can('po.close') && (sent || po.status === 'Approved') && pendingTotal > 0 && <button className="btn" onClick={closeRest}>Close PO</button>}
           <Link to="/pos">← All POs</Link>
         </div>
       </div>
@@ -60,7 +75,7 @@ export default function PoDetail({ id }: { id: string }) {
           <p><b>Vendor:</b> {vendor.name} {vendor.msme && <Badge>MSME</Badge>}<br /><span className="mut">{vendor.contact} · {vendor.email} · {vendor.whatsapp}</span>
             {vendor.msme && <><br /><span className="mut">Udyam: {vendor.udyamNo || '—'} ({vendor.msmeType || 'type not set'})</span></>}<br /><span className="mut">GSTIN {vendor.gstin || '—'} · {vendor.city}</span></p>
           <p><b>PO date:</b> {fmtDate(po.date)}<br /><b>Expected delivery:</b> {fmtDate(po.expectedDate)}</p>
-          <p><b>Created by:</b> {po.createdBy} ({po.department})<br /><b>Advance:</b> {po.advanceRequired ? inr(po.advanceAmount) : 'Not required'}<br /><b>Approval route:</b> {po.route.length ? po.route.join(' → ') : '—'}<br />{po.sentVia && <><b>Sent via:</b> {po.sentVia} to {po.sentTo}</>}{po.poFile && <><br /><b>PO copy sent:</b> <FileLink id={po.poFile} label="Open PDF" /></>}</p>
+          <p><b>Created by:</b> {po.createdBy} ({po.department})<br /><b>Advance:</b> {po.advanceRequired ? inr(po.advanceAmount) : 'Not required'}<br />{po.sentVia && <><b>Sent via:</b> {po.sentVia} to {po.sentTo}</>}{po.poFile && <><br /><b>PO copy sent:</b> <FileLink id={po.poFile} label="Open PDF" /></>}</p>
         </div>
         <p><b>Terms &amp; conditions:</b> {po.terms || <span className="mut">None</span>}</p>
       </Card>
@@ -70,8 +85,8 @@ export default function PoDetail({ id }: { id: string }) {
           <thead><tr><th>Item</th><th>Brand</th><th className="r">Price</th><th className="r">PO qty</th><th className="r">Received</th><th className="r">Pending</th><th className="r">Amount</th><th className="r">Pending value</th></tr></thead>
           <tbody>{po.lines.map(l => (
             <tr key={l.itemId + '|' + l.brand}><td>{itemName(s, l.itemId)}</td><td>{l.brand || <span className="mut">—</span>}</td><td className="r">{inr(l.price)}</td><td className="r">{l.qty}</td>
-              <td className="r">{receivedQty(s, po.id, l.itemId, l.brand)}</td><td className={'r' + (sent && pendingQty(s, po, l) > 0 ? ' bad' : '')}>{pendingQty(s, po, l)}</td><td className="r">{inr(l.qty * l.price)}</td><td className="r">{pendingQty(s, po, l) > 0 ? inr(pendingQty(s, po, l) * l.price) : '—'}</td></tr>
-          ))}<tr className="tot"><td colSpan={6} className="r">PO value (before tax) · still pending from vendor</td><td className="r">{inr(poValue(po))}</td><td className="r">{sent ? inr(pendingValue(s, po)) : '—'}</td></tr></tbody>
+              <td className="r">{receivedQty(s, po.id, l.itemId, l.brand)}</td><td className={'r' + (sent && pendingQty(s, po, l) > 0 ? ' bad' : '')}>{pendingQty(s, po, l)}</td><td className="r">{inr(l.qty * l.price)}</td><td className="r">{pendingQty(s, po, l) > 0 ? inr(pendingQty(s, po, l) * l.price) : ''}</td></tr>
+          ))}<tr className="tot"><td colSpan={6} className="r">Total before tax</td><td className="r">{inr(poValue(po))}</td><td className="r">{inr(pendingValue(s, po))}</td></tr></tbody>
         </table></Table>
       </Card>
 
@@ -89,9 +104,8 @@ export default function PoDetail({ id }: { id: string }) {
         <Card title="Next step">
           <div className="row">
             <Link to={`/pos/${po.id}/edit`} className="btn">Edit quantity / terms</Link>
-            <button className="btn primary" onClick={() => run(() => actions.submitPO(po.id))}>{po.status === 'Rejected' ? 'Resubmit for approval' : 'Submit for approval'}</button>
+            <SaveButton onClick={() => run(() => actions.submitPO(po.id))}>{po.status === 'Rejected' ? 'Resubmit for approval' : 'Submit for approval'}</SaveButton>
           </div>
-          {po.status === 'Rejected' && <p className="mut">Price can't be changed here – ask the Admin to update the vendor price list.</p>}
         </Card>
       )}
       {canApprove && (
@@ -108,7 +122,7 @@ export default function PoDetail({ id }: { id: string }) {
           <p>Advance of <b>{inr(po.advanceAmount)}</b> requested for {vendor.name}.</p>
           {!paying ? <button className="btn primary" onClick={() => setPaying(true)}>Record advance payment</button> : (
             <AdvanceForm onCancel={() => setPaying(false)} amount={po.advanceAmount} folder={po.poNo}
-              onSubmit={async (a, d, shot, full) => { if (await run(() => actions.payAdvance(po.id, a, d, full, shot))) setPaying(false); }} />
+              onSubmit={async (a, d, shot) => { if (await run(() => actions.payAdvance(po.id, a, d, false, shot))) setPaying(false); }} />
           )}
         </Card>
       )}
@@ -116,11 +130,12 @@ export default function PoDetail({ id }: { id: string }) {
         <Card title="Send PO to vendor">
           {po.advanceStatus === 'Requested' ? <div className="note">Waiting for Accounts to pay the advance before the PO can go to the vendor.</div> : (
             <>
-              <p className="mut">1. <b>Download the PO (PDF)</b> using the button at the top. 2. Open the email / WhatsApp message below and attach the PDF. 3. Press <b>Mark sent</b> – a copy of the PDF is saved in Google Drive against this PO.</p>
+              <p className="mut">Send the PDF to the vendor, then press “Mark sent”.</p>
               <div className="row">
+                <button className="btn" onClick={share}>Share PDF</button>
                 <a className="btn" target="_blank" rel="noreferrer" href={`mailto:${vendor.email}?subject=${encodeURIComponent('Purchase Order ' + po.poNo)}&body=${encodeURIComponent(poText + '\n\n(PO PDF attached)')}`}>Open email</a>
                 <button className="btn primary" disabled={pdfBusy} onClick={() => markSent('Email')}>Mark sent via Email</button>
-                <a className="btn" target="_blank" rel="noreferrer" href={`https://wa.me/${vendor.whatsapp}?text=${encodeURIComponent(poText)}`}>Open WhatsApp</a>
+                <a className="btn" target="_blank" rel="noreferrer" href={wa(poText)}>Open WhatsApp</a>
                 <button className="btn primary" disabled={pdfBusy} onClick={() => markSent('WhatsApp')}>Mark sent via WhatsApp</button>
               </div>
             </>
@@ -128,17 +143,18 @@ export default function PoDetail({ id }: { id: string }) {
         </Card>
       )}
       {can('receipt.create') && (sent || po.status === 'Approved') && pendingTotal > 0 && (
-        <Card title="Goods receipt"><button className="btn primary" onClick={() => go(`/receipts/${po.id}/new`)}>Receive goods against this PO</button></Card>
+        <Card title="Receive goods"><button className="btn primary" onClick={() => go(`/receipts/${po.id}/new`)}>Receive goods</button></Card>
       )}
 
-      <Card title="Goods receipts & invoices">
+      <Card title="Goods received">
         {invoicesOf(s, po.id).length === 0 ? <Empty>No goods received yet.</Empty> : (
           <Table><table>
-            <thead><tr><th>GRN</th><th>Invoice</th><th>Received</th><th className="r">Invoice total</th>{money && <><th className="r">Advance adj.</th><th className="r">Payable</th><th className="r">Paid</th><th className="r">Balance</th></>}<th>Accounts</th><th>Invoice copy</th></tr></thead>
+            <thead><tr><th>GRN</th><th>Invoice</th><th>Received</th><th className="r">Invoice total</th>{money && <><th className="r">Advance adj.</th><th className="r">Payable</th><th className="r">Paid</th><th className="r">Balance</th></>}<th>Accounts</th><th>Invoice copy</th>{can('receipt.correct') && <th></th>}</tr></thead>
             <tbody>{invoicesOf(s, po.id).map(r => (
-              <tr key={r.id}><td>{r.grnNo || '…'}</td><td>{r.invoiceNo}<br /><span className="mut">{fmtDate(r.invoiceDate)}</span></td><td className="nw">{fmtDate(r.receivedDate)}</td>
+              <Fragment key={r.id}><tr><td>{r.grnNo || '…'}</td><td>{r.invoiceNo}<br /><span className="mut">{fmtDate(r.invoiceDate)}</span>{r.note && <div className="mut small">{r.note}</div>}</td><td className="nw">{fmtDate(r.receivedDate)}</td>
                 <td className="r">{inr(r.grandTotal)}</td>{money && <><td className="r">{inr(r.advanceAdjusted)}</td><td className="r">{inr(r.payable)}</td>
-                <td className="r">{inr(receiptPaid(s, r))}</td><td className="r">{inr(receiptBalance(s, r))}</td></>}<td>{r.accepted ? <span className="ok">Accepted</span> : <span className="mut">Awaiting</span>}</td><td><FileLink id={r.invoiceFile} /></td></tr>
+                <td className="r">{inr(receiptPaid(s, r))}</td><td className="r">{inr(receiptBalance(s, r))}</td></>}<td>{r.type === 'Cancelled' ? <span className="mut">Cancelled</span> : r.accepted ? <span className="ok">Accepted</span> : <span className="mut">Awaiting</span>}</td><td><FileLink id={r.invoiceFile} /></td>{can('receipt.correct') && <td className="r">{r.type === 'Invoice' && (!r.accepted || can('master.manage')) && <button className="btn sm" onClick={() => setFix(fix === r.id ? '' : r.id)}>Correct</button>}</td>}</tr>
+              {fix === r.id && <tr className="detail"><td colSpan={11} className="wide"><CorrectReceipt r={r} onClose={() => setFix('')} /></td></tr>}</Fragment>
             ))}</tbody>
           </table></Table>
         )}
@@ -159,16 +175,6 @@ export default function PoDetail({ id }: { id: string }) {
   );
 }
 
-function AdvanceForm({ amount, folder, onSubmit, onCancel }: {
-  amount: number; folder: string; onSubmit: (a: number, d: string, shot: string | undefined, full: boolean) => unknown; onCancel: () => void;
-}) {
-  const [full, setFull] = useState(false);
-  return (
-    <PayForm defaultAmount={amount} folder={folder} requireShot onCancel={onCancel} submitLabel="Mark paid"
-      extra={<label className="field"><span>Status after payment</span>
-        <select value={full ? 'full' : 'adv'} onChange={e => setFull(e.target.value === 'full')}>
-          <option value="adv">Advance Paid</option><option value="full">Fully Paid</option>
-        </select></label>}
-      onSubmit={(a, d, shot) => onSubmit(a, d, shot, full)} />
-  );
+function AdvanceForm({ amount, folder, onSubmit, onCancel }: { amount: number; folder: string; onSubmit: (a: number, d: string, shot?: string) => unknown; onCancel: () => void }) {
+  return <PayForm max={amount} defaultAmount={amount} folder={folder} requireShot onCancel={onCancel} submitLabel="Mark paid" onSubmit={onSubmit} />;
 }

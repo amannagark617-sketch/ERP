@@ -97,7 +97,7 @@ var host = {
     var w = sh.getLastColumn();
     return (c[name] = w < 1 ? [] : sh.getRange(1, 1, 1, w).getValues()[0].map(String));
   },
-  _forget: function () { host._shCache = {}; host._hdrCache = {}; host._lastRow = {}; },
+  _forget: function () { host._shCache = {}; host._hdrCache = {}; host._lastRow = {}; host._maxRows = {}; },
 
   read: function (name) {
     var sh = host._sh(name);
@@ -123,9 +123,29 @@ var host = {
   },
 
   // New row: ONE call (headers are remembered). Existing row: read it, change the known columns, write it back (two calls).
-  _write: function (name, rowIdx, row, isNew) {
+  // A tab has a fixed number of rows (1,000 in a new one). Writing below the last one fails, so rows are added in time.
+  _room: function (name, lastIdx) {
+    var sh = host._sh(name), m = (host._maxRows = host._maxRows || {});
+    if (m[name] === undefined) m[name] = sh.getMaxRows();
+    if (lastIdx <= m[name]) return;
+    var add = Math.max(500, lastIdx - m[name]);
+    sh.insertRowsAfter(m[name], add);
+    m[name] += add;
+  },
+  // Where the row is NOW: somebody may have sorted the tab or deleted a line since it was read.
+  _where: function (name, was) {
+    var sh = host._sh(name), c = host._hdr(name).indexOf(was.header) + 1, n = sh.getLastRow();
+    var ids = c > 0 && n > 1 && was.value ? sh.getRange(2, c, n - 1, 1).getValues() : [], hit = [];
+    for (var i = 0; i < ids.length; i++) if (String(ids[i][0]).trim() === was.value) hit.push(i + 2);
+    if (hit.length !== 1) throw new Error('The ' + name + ' tab was changed at the same moment. Nothing was saved, please try again.');
+    return hit[0];
+  },
+  _write: function (name, rowIdx, row, isNew, was) {
     var sh = host._sh(name), headers = host._hdr(name);
+    if (isNew) host._room(name, rowIdx);
     var cur = isNew ? headers.map(function () { return ''; }) : sh.getRange(rowIdx, 1, 1, headers.length).getValues()[0];
+    var k = was ? headers.indexOf(was.header) : -1;
+    if (k >= 0 && String(cur[k]).trim() !== was.value) { rowIdx = host._where(name, was); cur = sh.getRange(rowIdx, 1, 1, headers.length).getValues()[0]; }
     headers.forEach(function (h, j) { if (h && Object.prototype.hasOwnProperty.call(row, h)) cur[j] = row[h]; });
     sh.getRange(rowIdx, 1, 1, headers.length).setValues([cur]);
   },
@@ -143,8 +163,7 @@ var host = {
     var lr = (host._lastRow = host._lastRow || {});
     if (lr[name] === undefined) lr[name] = Math.max(sh.getLastRow(), 1);
     var first = lr[name] + 1;
-    var need = first + rows.length - 1 - sh.getMaxRows();
-    if (need > 0) sh.insertRowsAfter(sh.getMaxRows(), need);
+    host._room(name, first + rows.length - 1);
     sh.getRange(first, 1, rows.length, headers.length).setValues(rows.map(function (row) {
       return headers.map(function (h) { return h && Object.prototype.hasOwnProperty.call(row, h) ? row[h] : ''; });
     }));
@@ -154,8 +173,13 @@ var host = {
   // Several changed rows: one read, then only writes (Google groups consecutive writes by itself)
   updateMany: function (name, rows) {
     var sh = host._sh(name), headers = host._hdr(name);
+    if (!rows.length) return;
     var top = rows.reduce(function (m, r) { return Math.min(m, r.idx); }, Infinity), end = rows.reduce(function (m, r) { return Math.max(m, r.idx); }, 0);
     var block = sh.getRange(top, 1, end - top + 1, headers.length).getValues();
+    for (var x = 0; x < rows.length; x++) { // the tab was sorted meanwhile: find every row again, one by one
+      var w = rows[x].was, k = w ? headers.indexOf(w.header) : -1;
+      if (k >= 0 && String(block[rows[x].idx - top][k]).trim() !== w.value) { rows.forEach(function (r) { host._write(name, r.idx, r.row, false, r.was); }); return; }
+    }
     rows.forEach(function (r) {
       var cur = block[r.idx - top];
       headers.forEach(function (h, j) { if (h && Object.prototype.hasOwnProperty.call(r.row, h)) cur[j] = r.row[h]; });
@@ -169,8 +193,31 @@ var host = {
       i = j + 1;
     }
   },
-  update: function (name, idx, row) { host._write(name, idx, row, false); },
-  remove: function (name, idx) { host._sh(name).deleteRow(idx); host._forget(); },
+  update: function (name, idx, row, was) { host._write(name, idx, row, false, was); },
+  remove: function (name, idx, was) {
+    var sh = host._sh(name), c = was ? host._hdr(name).indexOf(was.header) + 1 : 0;
+    if (c > 0 && String(sh.getRange(idx, c).getValues()[0][0]).trim() !== was.value) idx = host._where(name, was);
+    if (sh.getMaxRows() <= 2) sh.insertRowsAfter(sh.getMaxRows(), 100); // the only free row of a tab cannot be deleted
+    sh.deleteRow(idx); host._forget();
+  },
+  // Rows with one value in one column: reads that column, then just the rows that match (the Log grows for years)
+  findRows: function (name, header, value) {
+    var sh = host._sh(name), headers = host._hdr(name), c = headers.indexOf(header) + 1, n = sh.getLastRow(), out = [];
+    if (c < 1 || n < 2 || !value) return out;
+    var col = sh.getRange(2, c, n - 1, 1).getValues(), hits = [];
+    for (var i = 0; i < col.length; i++) if (String(col[i][0]) === value) hits.push(i + 2);
+    for (var a = 0; a < hits.length;) { // neighbours are read together
+      var b = a;
+      while (b + 1 < hits.length && hits[b + 1] === hits[b] + 1) b++;
+      sh.getRange(hits[a], 1, b - a + 1, headers.length).getValues().forEach(function (v) {
+        var o = {};
+        headers.forEach(function (h, j) { if (h) o[h] = v[j]; });
+        out.push(o);
+      });
+      a = b + 1;
+    }
+    return out;
+  },
   renameHeader: function (name, from, to) {
     host._forget();
     var sh = _ss().getSheetByName(name);
@@ -183,7 +230,8 @@ var host = {
   withLock: function (fn) {
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
-    try { return fn(); } finally { lock.releaseLock(); }
+    // Google keeps writes back for a while: they must be in the Sheet before the next person's save may start
+    try { host._forget(); return fn(); } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
   },
 
   cacheGet: function (k) { return CacheService.getScriptCache().get(k); },
@@ -228,15 +276,19 @@ function doGet() { return _json({ ok: true, app: 'Little Nap ERP API', hint: 'Us
 /** Run this ONCE from the editor. Safe to run again later (adds missing tabs/columns, never overwrites data). */
 function setup() {
   host._forget();
-  var msg = Core.setup(host);
+  var isNew = !_ss().getSheetByName('Vendors');
+  if (!isNew) { try { backupNow(); } catch (e) { Logger.log('No backup before setup: ' + e); } } // a copy of everything first
+  var msg = host.withLock(function () { return Core.setup(host); });
   var ss = _ss();
   var s1 = ss.getSheetByName('Sheet1'); // tidy: remove the empty default tab
   if (s1 && ss.getSheets().length > 1 && s1.getLastRow() === 0) ss.deleteSheet(s1);
   var out = msg + '\n\nYour spreadsheet:\n' + ss.getUrl() +
-    '\n\nNEXT: open the Users tab and type a password for the "admin" row. Then Deploy > New deployment > Web app.' +
-    '\nAlso run installBackup() once to get an automatic monthly backup copy in your Drive.';
+    (isNew ? '\n\nNEXT: open the Users tab and type a password for the "admin" row. Then Deploy > New deployment > Web app.'
+      : '\n\nNEXT: Deploy > Manage deployments > Edit (pencil) > Version: New version > Deploy.');
+  try { _backupEveryNight(); } catch (e) { out += '\n\nThe nightly backup could not be switched on. Run installBackup once.'; }
   Logger.log(out);
-  try { SpreadsheetApp.getUi().alert(out); } catch (e) { /* not run from a Sheet window */ }
+  // a small message in the Sheet; a pop-up there would keep the script waiting (it looked frozen)
+  try { ss.toast('Setup is finished.', 'Little Nap', 20); } catch (e) { /* not run from a Sheet window */ }
   return out;
 }
 
@@ -245,6 +297,7 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('Little Nap')
     .addItem('Check for mistakes', 'checkSheet')
     .addItem('Tidy up tabs and drop-downs', 'tidySheet')
+    .addItem('Back up now', 'backupFromMenu')
     .addToUi();
 }
 /** Completes rows typed by hand and lists anything the app cannot understand. */
@@ -256,31 +309,46 @@ function checkSheet() {
   return msg;
 }
 /** Puts the drop-downs, notes and hidden technical columns back. Your data is not changed. */
-function tidySheet() { host._forget(); Core.tidy(host); }
+function tidySheet() { host._forget(); host.withLock(function () { Core.tidy(host); }); }
 
 // ---------------------------------------------------------------- automatic backups
-var BACKUP_KEEP = 12;     // how many monthly copies to keep
+var BACKUP_KEEP = 30;          // how many of the newest copies to keep
+var BACKUP_MONTHS = 12;        // and the first copy of each of the last 12 months
 var BACKUP_FOLDER = 'Little Nap ERP Backups';
 
-/** Copies the whole spreadsheet into a Drive folder and deletes copies older than the last BACKUP_KEEP. */
+/** Copies the whole spreadsheet into a Drive folder and throws away copies that are no longer needed. */
 function backupNow() {
   var file = DriveApp.getFileById(_ss().getId());
   var it = DriveApp.getFoldersByName(BACKUP_FOLDER);
   var folder = it.hasNext() ? it.next() : DriveApp.createFolder(BACKUP_FOLDER);
-  var stamp = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+  var stamp = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'dd-MMM-yyyy HH.mm');
   file.makeCopy(file.getName() + ' - backup ' + stamp, folder);
   var files = [], f = folder.getFiles();
   while (f.hasNext()) files.push(f.next());
   files.sort(function (a, b) { return b.getDateCreated() - a.getDateCreated(); });
-  for (var i = BACKUP_KEEP; i < files.length; i++) files[i].setTrashed(true);
+  var first = {}, months = [];
+  files.forEach(function (x, n) { // newest first, so the last one seen of a month is its first copy
+    var m = Utilities.formatDate(x.getDateCreated(), 'Asia/Kolkata', 'yyyy-MM');
+    if (months.indexOf(m) < 0) months.push(m);
+    first[m] = n;
+  });
+  var keep = months.slice(0, BACKUP_MONTHS).map(function (m) { return first[m]; });
+  for (var i = BACKUP_KEEP; i < files.length; i++) if (keep.indexOf(i) < 0) files[i].setTrashed(true);
+}
+function backupFromMenu() {
+  backupNow();
+  try { _ss().toast('A copy is in the Drive folder "' + BACKUP_FOLDER + '".', 'Backup made', 15); } catch (e) { /* no window */ }
+}
+function _backupEveryNight() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'backupNow') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('backupNow').timeBased().everyDays(1).atHour(2).create();
 }
 
-/** Run once: makes a backup on the 1st of every month. */
+/** Switches the nightly backup on (setup does this too) and makes a copy now. */
 function installBackup() {
-  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'backupNow') ScriptApp.deleteTrigger(t); });
-  ScriptApp.newTrigger('backupNow').timeBased().onMonthDay(1).atHour(3).create();
+  _backupEveryNight();
   backupNow();
-  Logger.log('Backup installed: a copy is made on the 1st of every month into the Drive folder "' + BACKUP_FOLDER + '" (last ' + BACKUP_KEEP + ' kept). First copy made now.');
+  Logger.log('Backup installed: a copy is made every night into the Drive folder "' + BACKUP_FOLDER + '" (the last ' + BACKUP_KEEP + ' and one for each month are kept). First copy made now.');
 }
 
 // ---------------------------------------------------------------- sample data (optional)
@@ -388,6 +456,76 @@ var Core = (() => {
   };
   var stockKey = (itemId, brand) => itemId + "|" + normBrand(brand).toLowerCase();
   var sameBrand = (a, b) => normBrand(a).toLowerCase() === normBrand(b).toLowerCase();
+
+  // src/shared/fifo.ts
+  var r2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+  var fifoEvent = (x) => ({
+    key: stockKey(x.itemId, x.brand),
+    date: x.date,
+    id: x.id,
+    kind: x.type === "IN" || x.type === "ADJUST" && x.qty > 0 ? "in" : "out",
+    qty: Math.abs(x.qty),
+    price: x.price || 0,
+    auto: x.type === "ADJUST" && !x.price,
+    back: x.type === "ADJUST" && !!x.toDept,
+    ref: x.grnNo || x.note || ""
+  });
+  function runFifo(events, listPrice, base = {}) {
+    var _a, _b;
+    const batches = {}, cost = {}, last = {}, lastOut = {};
+    const debts = {};
+    Object.keys(base).forEach((k) => {
+      const x = base[k];
+      batches[k] = x.b.map(([date, qty, price, unknown]) => ({ date, ref: "Older stock", qty, remaining: qty, price, unknownCost: unknown ? true : void 0 }));
+      if (x.last) last[k] = x.last;
+      if (x.owed) debts[k] = [{ qty: x.owed }];
+    });
+    const ev = events.slice().sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.kind !== b.kind ? a.kind === "in" ? -1 : 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    for (const e of ev) {
+      if (!e.qty) continue;
+      const q = batches[e.key] || (batches[e.key] = []);
+      if (e.kind === "in") {
+        let price = e.price, unknown = false, ref = e.ref;
+        if (e.auto) {
+          const p = (_b = (_a = e.back ? lastOut[e.key] : void 0) != null ? _a : last[e.key]) != null ? _b : listPrice(e.key);
+          if (p === void 0) unknown = true;
+          else {
+            price = p;
+            ref += " (cost taken automatically)";
+          }
+        } else if (e.price > 0) last[e.key] = e.price;
+        const b = { date: e.date, ref, qty: e.qty, remaining: e.qty, price, unknownCost: unknown || void 0 };
+        cost[e.id] = r2(e.qty * price);
+        const d = debts[e.key];
+        while (d && d.length && b.remaining > 0) {
+          const take = Math.min(b.remaining, d[0].qty);
+          b.remaining = q6(b.remaining - take);
+          d[0].qty = q6(d[0].qty - take);
+          if (d[0].id) cost[d[0].id] = r2((cost[d[0].id] || 0) + take * price);
+          if (d[0].qty <= 0) d.shift();
+        }
+        q.push(b);
+        continue;
+      }
+      let need2 = e.qty, c2 = 0;
+      for (const b of q) {
+        if (need2 <= 0) break;
+        const take = Math.min(b.remaining, need2);
+        b.remaining = q6(b.remaining - take);
+        need2 = q6(need2 - take);
+        c2 += take * b.price;
+      }
+      cost[e.id] = r2(c2);
+      if (need2 > 0) (debts[e.key] || (debts[e.key] = [])).push({ id: e.id, qty: need2 });
+      else if (e.qty > 0) lastOut[e.key] = c2 / e.qty;
+    }
+    const owed = {};
+    Object.keys(debts).forEach((k) => {
+      const n = q6(debts[k].reduce((a, d) => a + d.qty, 0));
+      if (n > 0) owed[k] = n;
+    });
+    return { batches, cost, last, owed };
+  }
 
   // src/shared/dates.ts
   var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -620,12 +758,14 @@ var Core = (() => {
         c("receivedDate", "Received Date (Factory In)", "date"),
         c("subtotal", "Sub-total", "num"),
         c("taxTotal", "Tax", "num"),
+        c("other", "Freight / Other", "num"),
         c("grandTotal", "Grand Total", "num"),
         c("advanceAdjusted", "Advance Adjusted", "num"),
         c("payable", "Payable", "num"),
         c("dueDate", "Payment Due Date", "date"),
         c("accepted", "Accepted by Accounts (Yes/No)", "bool"),
         c("acceptedDate", "Accepted Date", "date"),
+        c("note", "Note"),
         c("invoiceFile", "Invoice File (Drive ID)"),
         c("createdBy", "Created By"),
         c("poId", "PO Key"),
@@ -706,7 +846,7 @@ var Core = (() => {
       code: "Your own code. Optional.",
       group: "e.g. Domestic, OKIN, La-Z-Boy",
       dailyUse: "How much is used per day. Leave blank and the app works it out from what is issued.",
-      unit: "The unit you pay for. Stock and price are always in this unit.",
+      unit: "The unit you pay for. Stock and price are always in this unit. Do not change it once the item has stock: make a new item instead.",
       pack: "Optional, for things bought in one unit and used in another. Examples: 1 roll = 25 mtr   or   1 drum = 25 kg   or   1 sheet = 48 x 72 inch",
       leadDays: "Days from ordering to delivery.",
       safety: "Blank = 1. Maximum stock = daily use x lead time x safety factor.",
@@ -716,6 +856,7 @@ var Core = (() => {
       active: "No = hidden in the app. Use this instead of deleting the row."
     },
     prices: { vendorName: "Pick from the list.", itemName: "Pick from the list.", brand: "Leave blank if there is no brand.", price: "One row for each vendor, item and brand. POs already made keep their old price." },
+    payments: { amount: "Numbers only. A wrong entry can be corrected here." },
     stock: { itemName: "You can type a correction in the next empty row: Date, Item, Quantity and a Note.", type: "Blank or ADJUST = correction. OUT = issued. IN is written by goods receipts.", qty: "For a correction: plus adds, minus removes.", price: "Only for opening stock or corrections that add. Purchases take the PO price." }
   };
   var LISTS = {
@@ -955,7 +1096,8 @@ var Core = (() => {
         { key: "MsmeMaxDays", value: "45", description: "Maximum payment days for MSME vendors" },
         { key: "TaxRates", value: "0,5,18", description: "Tax rates offered at goods receipt (%)" },
         { key: "InvoiceTolerance", value: "1", description: "Allowed difference (Rs) between system total and invoice total" },
-        { key: "RecentMonths", value: "6", description: 'The app loads settled POs/stock from the last N months (open items always load). "Load full history" in the app shows everything' },
+        { key: "ExtraReceivePercent", value: "5", description: "How much more than ordered the store may receive (%). More than this only the Admin can receive" },
+        { key: "RecentMonths", value: "6", description: 'The app loads settled POs/stock from the last N months (open items always load). "Show older" in the app shows everything' },
         { key: "PoSignatory", value: "Authorised Signatory", description: "Text under the signature line on the PO" },
         { key: "PoTerms", value: "Please quote the PO number on every invoice, delivery challan and correspondence.|Goods are subject to inspection and acceptance at our factory. Rejected goods will be returned or replaced at the supplier's cost.|Invoices must carry GSTIN, HSN code, PO number and the vendor's bank details. Payment is released after invoice acceptance, as per the payment terms above.|MSME suppliers are paid within the period required by law (maximum 45 days).", description: "Standard terms printed on every PO. Use | between points" },
         { key: "DriveFolderId", value: "", description: "Drive folder for uploads (filled in automatically)" }
@@ -979,7 +1121,7 @@ var Core = (() => {
   }
 
   // src/shared/version.ts
-  var SERVER_VERSION = 5;
+  var SERVER_VERSION = 6;
 
   // src/shared/sample.ts
   var SAMPLE_PASSWORD = "Demo@1234";
@@ -989,7 +1131,7 @@ var Core = (() => {
     d.setUTCDate(d.getUTCDate() + n);
     return d.toISOString().slice(0, 10);
   };
-  var r2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+  var r22 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
   function sampleUsers() {
     const u = (id, name, role, department, level) => ({ loginId: SAMPLE_USER_PREFIX + id, password: SAMPLE_PASSWORD, name, role, department, level, reportsTo: "admin", active: true });
     return [
@@ -1249,10 +1391,10 @@ var Core = (() => {
     for (const r of rcs) {
       const po = pos.find((p) => p.n === r.po);
       const priced = r.lines.map(([item, brand, qty, tax2]) => ({ item, brand, qty, tax: tax2, price: price(po.vendor, item, brand) }));
-      const sub = r2(priced.reduce((a, l) => a + l.qty * l.price, 0));
-      const tax = r2(priced.reduce((a, l) => a + l.qty * l.price * l.tax / 100, 0));
+      const sub = r22(priced.reduce((a, l) => a + l.qty * l.price, 0));
+      const tax = r22(priced.reduce((a, l) => a + l.qty * l.price * l.tax / 100, 0));
       const vi = vendorOf[po.vendor];
-      payable[r.id] = r2(sub + tax - r.advAdj);
+      payable[r.id] = r22(sub + tax - r.advAdj);
       receiptRows.push({
         id: r.id,
         grnNo: "GRN-" + String(r.grn).padStart(4, "0"),
@@ -1266,7 +1408,7 @@ var Core = (() => {
         receivedDate: D(r.date),
         subtotal: sub,
         taxTotal: tax,
-        grandTotal: r2(sub + tax),
+        grandTotal: r22(sub + tax),
         advanceAdjusted: r.advAdj,
         payable: payable[r.id],
         dueDate: addDays(D(r.date), vi.msme ? Math.min(vi.terms, 45) : vi.terms),
@@ -1406,11 +1548,11 @@ var Core = (() => {
   var MAX_FILE_BYTES = 8 * 1024 * 1024;
   var ADMIN_LEVEL = 5;
   var CAPS = {
-    cPo: ["po.save", "po.submit", "po.send", "query.raise"],
+    cPo: ["po.save", "po.submit", "po.send", "po.close", "query.raise"],
     cAdvance: ["advance.pay"],
-    cReceive: ["receipt.create", "query.raise"],
-    cIssue: ["stock.issue"],
-    cAdjust: ["stock.adjust"],
+    cReceive: ["receipt.create", "receipt.correct", "query.raise"],
+    cIssue: ["stock.issue", "stock.return"],
+    cAdjust: ["stock.adjust", "receipt.correct"],
     cPay: ["invoice.accept", "payment.make", "opening.add"],
     cMaster: ["master.manage"],
     cUsers: ["users.manage"]
@@ -1422,12 +1564,15 @@ var Core = (() => {
     "po.reject": { tables: ["pos"], edit: ["pos"] },
     "po.send": { tables: ["pos"], edit: ["pos"] },
     "advance.pay": { tables: ["pos", "payments"], edit: ["pos"] },
-    "receipt.create": { tables: ["receipts", "stock", "poLines", "pos"], edit: ["poLines", "pos"] },
+    "po.close": { tables: ["pos"], edit: ["pos"] },
+    "receipt.create": { tables: ["receipts", "stock", "pos"], edit: ["pos"] },
+    "receipt.correct": { tables: ["receipts", "stock"], edit: ["receipts", "stock"] },
     "invoice.accept": { tables: ["receipts"], edit: ["receipts"] },
     "payment.make": { tables: ["payments"], edit: [] },
     "opening.add": { tables: ["receipts"], edit: [] },
     "query.raise": { tables: ["poLines"], edit: ["poLines"] },
     "stock.issue": { tables: ["stock"], edit: [] },
+    "stock.return": { tables: ["stock"], edit: [] },
     "stock.adjust": { tables: ["stock"], edit: [] },
     "master.manage": { tables: ["vendors", "items", "prices", "poLines"], edit: ["vendors", "items", "prices", "poLines"] }
   };
@@ -1437,13 +1582,43 @@ var Core = (() => {
     constructor(host) {
       this.host = host;
       this.cache = {};
+      /** How to take back what this request has written so far (a save is all or nothing). */
+      this.undo = null;
     }
     rows(k) {
       if (!this.cache[k]) {
         const d = def(k);
-        this.cache[k] = this.host.read(d.sheet).map((raw) => ({ ...fromSheet(d, raw), __row: raw.__row }));
+        this.cache[k] = this.host.read(d.sheet).map((raw) => {
+          var _a;
+          return { ...fromSheet(d, raw), __row: raw.__row, __key: String((_a = raw[this.idHeader(k)]) != null ? _a : "").trim() };
+        });
       }
       return this.cache[k];
+    }
+    idHeader(k) {
+      const d = def(k);
+      return allCols(d).filter((c2) => c2.key === d.id)[0].header;
+    }
+    was(k, r) {
+      return { header: this.idHeader(k), value: r.__key || "" };
+    }
+    /** Runs the writes; if one of them fails, everything written before it is put back. */
+    atomic(fn) {
+      this.undo = [];
+      try {
+        fn();
+      } catch (e) {
+        const list = this.undo.reverse();
+        this.undo = null;
+        list.forEach((f) => {
+          try {
+            f();
+          } catch {
+          }
+        });
+        throw e;
+      }
+      this.undo = null;
     }
     find(k, id) {
       return id ? this.rows(k).find((r) => r[def(k).id] === id) : void 0;
@@ -1453,28 +1628,41 @@ var Core = (() => {
       const rows = this.rows(k);
       const i = rows.findIndex((r) => r[d.id] === e[d.id]);
       if (i >= 0) {
-        this.host.update(d.sheet, rows[i].__row, toSheet(d, e));
-        rows[i] = { ...e, __row: rows[i].__row };
-      } else rows.push({ ...e, __row: this.host.append(d.sheet, toSheet(d, e)) });
+        const old = rows[i], back = toSheet(d, old);
+        if (this.undo) this.undo.push(() => this.host.update(d.sheet, old.__row, back, { header: this.idHeader(k), value: String(e[d.id]) }));
+        this.host.update(d.sheet, old.__row, toSheet(d, e), this.was(k, old));
+        rows[i] = { ...e, __row: old.__row, __key: e[d.id] };
+      } else {
+        const at = this.host.append(d.sheet, toSheet(d, e));
+        if (this.undo) this.undo.push(() => this.host.remove(d.sheet, at, { header: this.idHeader(k), value: String(e[d.id]) }));
+        rows.push({ ...e, __row: at, __key: e[d.id] });
+      }
     }
     /** Many rows of one table: new ones are written with one call, changed ones after a single read (a stock count or import would otherwise take minutes). */
     putAll(k, list) {
       const d = def(k);
       const rows = this.rows(k);
       const at = new Map(rows.map((r, i) => [r[d.id], i]));
-      const fresh = [], changed = [];
+      const fresh = [], changed = [], back = [];
       for (const e of list) {
         const i = at.get(e[d.id]);
         if (i === void 0) fresh.push(e);
         else {
-          changed.push({ idx: rows[i].__row, row: toSheet(d, e) });
-          rows[i] = { ...e, __row: rows[i].__row };
+          back.push({ idx: rows[i].__row, row: toSheet(d, rows[i]) });
+          changed.push({ idx: rows[i].__row, row: toSheet(d, e), was: this.was(k, rows[i]) });
+          rows[i] = { ...e, __row: rows[i].__row, __key: e[d.id] };
         }
       }
-      if (changed.length) this.host.updateMany(d.sheet, changed);
+      if (changed.length) {
+        if (this.undo) this.undo.push(() => this.host.updateMany(d.sheet, back));
+        this.host.updateMany(d.sheet, changed);
+      }
       if (fresh.length) {
         const first = this.host.appendMany(d.sheet, fresh.map((e) => toSheet(d, e)));
-        fresh.forEach((e, n) => rows.push({ ...e, __row: first + n }));
+        if (this.undo) this.undo.push(() => {
+          for (let n = fresh.length - 1; n >= 0; n--) this.host.remove(d.sheet, first + n);
+        });
+        fresh.forEach((e, n) => rows.push({ ...e, __row: first + n, __key: e[d.id] }));
       }
     }
     /** Add a brand-new row WITHOUT reading the table first (the Log is append-only and by far the biggest tab). */
@@ -1483,19 +1671,35 @@ var Core = (() => {
     }
     /** Rewrite one row that is already loaded. */
     touch(k, row) {
-      this.host.update(def(k).sheet, row.__row, toSheet(def(k), row));
+      this.host.update(def(k).sheet, row.__row, toSheet(def(k), row), this.was(k, row));
     }
     /** Rewrite rows that are already loaded (used to complete rows typed by hand; 500 pasted rows must not take 500 trips). */
     touchAll(k, rows) {
-      this.host.updateMany(def(k).sheet, rows.map((r) => ({ idx: r.__row, row: toSheet(def(k), r) })));
+      this.host.updateMany(def(k).sheet, rows.map((r) => ({ idx: r.__row, row: toSheet(def(k), r), was: this.was(k, r) })));
+      rows.forEach((r) => {
+        r.__key = r[def(k).id];
+      });
+    }
+    del(k, id) {
+      const d = def(k), rows = this.rows(k), i = rows.findIndex((r) => r[d.id] === id);
+      if (i < 0) return;
+      const old = rows[i], back = toSheet(d, old);
+      this.host.remove(d.sheet, old.__row, this.was(k, old));
+      if (this.undo) this.undo.push(() => {
+        this.host.append(d.sheet, back);
+      });
+      rows.splice(i, 1);
+      rows.forEach((r) => {
+        if (r.__row > old.__row) r.__row -= 1;
+      });
     }
   };
   var clean = (e) => {
-    const { __row, __bad, ...rest } = e;
+    const { __row, __bad, __key, ...rest } = e;
     return rest;
   };
   var lc = (s) => String(s != null ? s : "").trim().toLowerCase();
-  var r22 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+  var r23 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
   function settingsOf(db) {
     const o = {};
     db.rows("settings").forEach((r) => {
@@ -1557,14 +1761,15 @@ var Core = (() => {
     if (!u.active) throw new ApiError("This login is switched off. Ask the Admin to set Active to Yes.", "AUTH");
     const user = buildUser(db, u);
     const token = host.uuid().replace(/-/g, "") + host.uuid().replace(/-/g, "");
-    host.cachePut("sess:" + token, u.loginId, SESSION_TTL);
+    host.cachePut("sess:" + token, sessionOf(db.rows("users").find((r) => r.loginId === u.loginId)), SESSION_TTL);
     return { token, user, ...req.boot ? { boot: bootstrap(host, db, user, false) } : {} };
   }
+  var sessionOf = (u) => u.loginId + "|" + String(u.password).slice(-12);
   function authenticate(host, db, token) {
-    const loginId = token ? host.cacheGet("sess:" + token) : null;
-    const u = loginId && db.rows("users").find((r) => r.loginId === loginId);
+    const sess = token ? host.cacheGet("sess:" + token) : null;
+    const u = sess && db.rows("users").find((r) => r.loginId && sessionOf(r) === sess);
     if (!u || !u.active) throw new ApiError("Session expired. Please log in again.", "AUTH");
-    host.cachePut("sess:" + token, u.loginId, SESSION_TTL);
+    host.cachePut("sess:" + token, sess, SESSION_TTL);
     return buildUser(db, u);
   }
   var need = (user, perm) => {
@@ -1585,13 +1790,33 @@ var Core = (() => {
     const ids = new Set(db.rows("receipts").filter((r) => r.poId === poId).map((r) => r.id));
     return db.rows("stock").filter((s) => s.type === "IN" && s.itemId === itemId && sameBrand(s.brand, brand) && ids.has(s.receiptId)).reduce((a, s) => a + s.qty, 0);
   }
+  function olderBatches(db, rows) {
+    if (!rows.length) return {};
+    const live = new Set(db.rows("vendors").filter((v) => v.active).map((v) => v.id)), list = {};
+    db.rows("prices").forEach((p) => {
+      const k = stockKey(p.itemId, p.brand);
+      if (p.price > 0 && live.has(p.vendorId) && !(list[k] <= p.price)) list[k] = p.price;
+    });
+    const run = runFifo(rows.map(fifoEvent), (k) => list[k]), out = {};
+    Object.keys(run.batches).forEach((k) => {
+      out[k] = { b: run.batches[k].filter((b) => b.remaining > 0).map((b) => b.unknownCost ? [b.date, b.remaining, 0, 1] : [b.date, b.remaining, b.price]) };
+      if (run.last[k]) out[k].last = run.last[k];
+      if (run.owed[k]) out[k].owed = run.owed[k];
+    });
+    rows.forEach((x) => {
+      const o = out[stockKey(x.itemId, x.brand)];
+      if (o && (x.type !== "ADJUST" || !o.moved) && (!o.moved || x.date > o.moved)) o.moved = x.date;
+    });
+    return out;
+  }
   function monthsAgo(today, n) {
     const d = /* @__PURE__ */ new Date(today + "T00:00:00Z");
     d.setUTCMonth(d.getUTCMonth() - n);
     return d.toISOString().slice(0, 10);
   }
-  function repairHandTypedRows(host, db) {
+  function repairHandTypedRows(host, db, write) {
     const now = host.now(), issues = [];
+    const born = /* @__PURE__ */ new Set();
     const changed = {};
     const mark = (k, r) => {
       r._v = (r._v || 0) + 1;
@@ -1604,7 +1829,13 @@ var Core = (() => {
     for (const k of ["vendors", "items"]) {
       const d = def(k), rows = db.rows(k), nameCol = k === "items" ? "itemName" : "vendorName";
       const byId = /* @__PURE__ */ new Map(), names = /* @__PURE__ */ new Map();
-      let n = rows.reduce((m, r) => Math.max(m, Number(String(r[d.id]).replace(/\D/g, "")) || 0), 0);
+      const ref = k === "items" ? "itemId" : "vendorId", num = new RegExp("^" + d.autoId + "(\\d{1,9})$");
+      const users = k === "items" ? ["prices", "poLines", "stock"] : ["prices", "pos", "receipts"];
+      const top = (list, key) => list.reduce((m, r) => {
+        const x = num.exec(String(r[key]));
+        return x ? Math.max(m, Number(x[1])) : m;
+      }, 0);
+      let n = Math.max(top(rows, d.id), ...users.map((t) => top(db.rows(t), ref)));
       for (const r of rows) {
         const twin = r[d.id] && byId.get(r[d.id]);
         if (twin) {
@@ -1621,6 +1852,7 @@ var Core = (() => {
         }
         if (!r[d.id]) {
           r[d.id] = d.autoId + ++n;
+          born.add(r);
           mark(k, r);
         }
         const same2 = names.get(lc(r.name));
@@ -1640,7 +1872,9 @@ var Core = (() => {
     const V = index(vendors), I = index(items);
     const resolve = (x, id, name) => {
       const cur = x.id.get(id);
-      return cur && lc(cur.name) === lc(name) ? cur : x.name.get(lc(name)) || cur;
+      if (cur && lc(cur.name) === lc(name)) return cur;
+      const other = x.name.get(lc(name));
+      return other && !(cur && born.has(other)) ? other : cur;
     };
     const keys = /* @__PURE__ */ new Map();
     for (const p of db.rows("prices")) {
@@ -1677,7 +1911,22 @@ var Core = (() => {
     for (const r of db.rows("stock")) {
       if (r.id && !seen.has(r.id)) {
         seen.add(r.id);
-        if (!I.id.has(r.itemId)) gone.add(r.itemName || r.itemId);
+        const cur = I.id.get(r.itemId);
+        if (!cur) {
+          gone.add(r.itemName || r.itemId);
+          continue;
+        }
+        if (lc(cur.name) === lc(r.itemName)) continue;
+        const other = r.itemName && resolve(I, r.itemId, r.itemName);
+        if (other && other !== cur) {
+          if (r.type === "IN") {
+            issues.push(`${at("stock", r)}: goods received cannot be moved to \u201C${r.itemName}\u201D here. Correct the receipt in the app instead (Receive goods \u2192 Correct).`);
+            continue;
+          }
+          r.itemId = other.id;
+        }
+        r.itemName = I.id.get(r.itemId).name;
+        mark("stock", r);
         continue;
       }
       if (!r.itemName && !r.qty) continue;
@@ -1708,23 +1957,28 @@ var Core = (() => {
     for (const i of items) if (i.name && i.pack && !parsePack(i.pack, i.unit)) issues.push(`${at("items", i)}: Pack Size \u201C${i.pack}\u201D is not understood. Write it like \u201C1 roll = 25 mtr\u201D, \u201C1 drum = 25 kg\u201D or \u201C1 sheet = 48 x 72 inch\u201D; one side must be the item's unit (${i.unit}).`);
     gone.forEach((n) => issues.push(`Items: \u201C${n}\u201D has stock entries but its row was deleted. Type the item again only if it is new; to hide an item set Active to No.`));
     for (const u of db.rows("users")) if (u.loginId && lc(u.role) !== "admin" && !db.rows("roles").some((r) => lc(r.role) === lc(u.role))) issues.push(`${at("users", u)}: role \u201C${u.role}\u201D is not in the Roles tab.`);
-    for (const k of ["vendors", "items", "prices", "stock", "roles"]) for (const r of db.rows(k)) if (r.__bad) issues.push(`${at(k, r)}: ${r.__bad.join(" and ")} must be a number.`);
+    for (const k of ["vendors", "items", "prices", "stock", "roles", "pos", "poLines", "receipts", "payments"]) for (const r of db.rows(k)) if (r.__bad) issues.push(`${at(k, r)}: ${r.__bad.join(" and ")} must be a number.`);
+    let todo = false;
     Object.keys(changed).forEach((k) => {
       const ok = changed[k].filter((r) => !r.__bad);
-      if (ok.length) db.touchAll(k, ok);
+      if (ok.length) {
+        todo = true;
+        if (write) db.touchAll(k, ok);
+      }
     });
-    return issues;
+    return { issues, todo };
   }
   function tidy(host) {
     for (const k of Object.keys(TABLES)) host.dress(def(k).sheet, dressOf(k));
   }
   function checkSheet(host) {
-    const l = repairHandTypedRows(host, new Db(host));
+    const l = repairHandTypedRows(host, new Db(host), true).issues;
     host.bumpStamp();
     return l;
   }
-  function bootstrap(host, db, user, all) {
-    const issues = repairHandTypedRows(host, db);
+  function bootstrap(host, db, user, all, write = true) {
+    const stamp = host.stamp();
+    const { issues, todo } = repairHandTypedRows(host, db, write);
     const s = settingsOf(db);
     const recent = Math.max(1, Number(s.RecentMonths) || 6);
     const cutoff = monthsAgo(host.now().slice(0, 10), recent);
@@ -1756,7 +2010,7 @@ var Core = (() => {
     const settledReceipt = (r) => r.accepted && (paid.get(r.id) || 0) >= r.payable - 0.01;
     const settledPO = (po) => {
       const ls = linesByPO.get(po.id) || [];
-      return po.status === "Sent to Vendor" && ls.length > 0 && ls.every((l) => (inQty.get(lineKey(po.id, l.itemId, l.brand)) || 0) >= l.qty - 1e-6) && (receiptsByPO.get(po.id) || []).every(settledReceipt);
+      return (po.status === "Closed" || po.status === "Sent to Vendor" && ls.length > 0 && ls.every((l) => (inQty.get(lineKey(po.id, l.itemId, l.brand)) || 0) >= l.qty - 1e-6)) && (receiptsByPO.get(po.id) || []).every(settledReceipt);
     };
     const poIn = new Set(pos.filter((p) => all || p.date >= cutoff || !settledPO(p)).map((p) => p.id));
     const rcIn = new Set(receipts.filter((r) => r.poId ? poIn.has(r.poId) : all || r.invoiceDate >= cutoff || !settledReceipt(r)).map((r) => r.id));
@@ -1771,6 +2025,8 @@ var Core = (() => {
     Object.keys(full).forEach((k) => {
       stockBase[k] = q6(full[k] - (shown[k] || 0));
     });
+    const sent = new Set(stockOut.map((x) => x.id));
+    const fifoBase = olderBatches(db, stock.filter((x) => !sent.has(x.id)));
     const data = {
       items: db.rows("items").filter((r) => r.id).map(clean),
       // bank details go only to people who pay vendors or maintain the vendor list
@@ -1789,10 +2045,12 @@ var Core = (() => {
       config: { settings: s, roles, approvers: approversOf(roles) },
       data,
       stockBase,
+      fifoBase,
       partial: !all && (poIn.size < pos.length || rcIn.size < receipts.length || stockOut.length < stock.length),
       cutoff,
-      stamp: host.stamp(),
+      stamp,
       server: SERVER_VERSION,
+      ...todo && !write ? { todo: true } : {},
       ...user.permissions.indexOf("master.manage") >= 0 && issues.length ? { issues: issues.slice(0, 50) } : {}
     };
   }
@@ -1845,10 +2103,17 @@ var Core = (() => {
       return Array.from(m.values());
     }
   };
+  function paidOn(db, receiptId) {
+    return db.rows("payments").filter((x) => x.receiptId === receiptId).reduce((a, x) => {
+      if (x.__bad) throw new ApiError(`Payments row ${x.__row} in the Google Sheet: ${x.__bad.join(" and ")} must be a number. Correct it first.`);
+      return a + x.amount;
+    }, 0);
+  }
   var same = (a, b, keys) => keys.every((k) => a[k] === b[k]);
   var PENDING = (role) => "Pending " + role;
   var PO_FROZEN = ["vendorId", "terms", "expectedDate", "advanceRequired", "advanceAmount", "route", "date"];
   function guards(action, user, ops, db) {
+    var _a;
     const v = new View(db, ops);
     const bad = (m, code = "FORBIDDEN") => {
       throw new ApiError(m, code);
@@ -1861,10 +2126,11 @@ var Core = (() => {
         if (action === "po.submit" && !cur) bad("Save the PO first");
         if (!db.find("vendors", p.vendorId)) bad("Unknown vendor");
         if (p.status === "Draft" || cur && cur.status === "Rejected" && p.status === "Rejected") continue;
-        const value = r22(v.lines(p.id).reduce((a, l) => a + l.qty * l.price, 0));
+        const value = r23(v.lines(p.id).reduce((a, l) => a + l.qty * l.price, 0));
         const route = routeFor(approvers, value);
         const want = route.length ? PENDING(route[0]) : "Approved";
         if (p.status !== want || p.route !== route.join(",") || p.step !== 0) bad("Approval route does not match the Roles tab (Approves POs above)");
+        if (p.advanceRequired && p.advanceAmount > value * (1 + Math.max(0, ...parseRates(settingsOf(db).TaxRates)) / 100) + 1) bad("The advance is more than the PO is worth", "ERROR");
         if (!route.length && p.advanceStatus !== (p.advanceRequired ? "Requested" : "Not Required")) bad("Advance status is wrong");
       } else if (action === "po.approve" || action === "po.reject") {
         if (!cur || lc(cur.status) !== lc(PENDING(user.role))) bad(`This PO is not waiting for the ${user.role}`);
@@ -1890,7 +2156,13 @@ var Core = (() => {
         PO_FROZEN.forEach((f) => {
           if (cur[f] !== p[f]) bad("Only the sending details can change here");
         });
-        if (cur.advanceStatus !== p.advanceStatus) bad("Advance status cannot change here");
+        if (p.advanceStatus !== (cur.advanceStatus === "Requested" ? "Not Required" : cur.advanceStatus)) bad("Advance status cannot change here");
+      } else if (action === "po.close") {
+        if (!cur || cur.status !== "Sent to Vendor" && cur.status !== "Approved" || p.status !== "Closed") bad("Only an approved or sent PO can be closed");
+        if (p.advanceStatus !== (cur.advanceStatus === "Requested" ? "Not Required" : cur.advanceStatus)) bad("Advance status cannot change here");
+        PO_FROZEN.forEach((f) => {
+          if (cur[f] !== p[f]) bad("Only closing is possible here");
+        });
       } else if (action === "advance.pay") {
         if (!cur || cur.advanceStatus !== "Requested" || ["Advance Paid", "Fully Paid"].indexOf(p.advanceStatus) < 0 || p.status !== cur.status) bad("No advance is pending for this PO");
         PO_FROZEN.forEach((f) => {
@@ -1899,23 +2171,33 @@ var Core = (() => {
       }
     }
     if (action === "po.save") {
+      for (const o of ops) {
+        if (o.table !== "poLines") continue;
+        const cur = db.find("poLines", o.t === "delete" ? o.id : o.row.id);
+        for (const id of [cur && cur.poId, o.row && o.row.poId]) {
+          const p = id && db.find("pos", id);
+          if (p && p.status !== "Draft" && p.status !== "Rejected") bad("This PO can no longer be edited");
+        }
+      }
       for (const l of v.ups("poLines")) {
         if (l.id !== lineKey(l.poId, l.itemId, l.brand)) bad("Invalid PO line");
         const cur = db.find("poLines", l.id);
-        if (cur) {
-          if (cur.price !== l.price || cur.itemId !== l.itemId || !sameBrand(cur.brand, l.brand)) bad("PO price cannot be changed. Ask the Admin to update the vendor price.");
-          continue;
-        }
+        if (!(l.qty > 0)) bad("Quantity must be more than zero");
+        if (cur && cur.price === l.price && cur.itemId === l.itemId && sameBrand(cur.brand, l.brand)) continue;
         const po = v.get("pos", l.poId);
         const pr = po && db.find("prices", lineKey(po.vendorId, l.itemId, l.brand));
         if (!pr || pr.price !== l.price) bad("PO price must match the vendor price list");
-        if (!(l.qty > 0)) bad("Quantity must be more than zero");
       }
     }
     if (action === "advance.pay") {
       const pays = v.ups("payments");
       if (!pays.length || !v.ups("pos").length) bad("Nothing to pay");
       if (pays.some((x) => x.kind !== "advance" || !(x.amount > 0) || !db.find("pos", x.poId))) bad("Only advance payments here");
+      for (const x of pays) {
+        const po = db.find("pos", x.poId);
+        if (db.rows("receipts").some((r) => r.poId === po.id && r.type === "Invoice")) bad("The goods have already arrived. Pay the invoice instead of the advance.", "ERROR");
+        if (pays.filter((y) => y.poId === po.id).reduce((a, y) => a + y.amount, 0) > po.advanceAmount + 0.01) bad(`The approved advance is Rs ${po.advanceAmount}`, "ERROR");
+      }
     }
     if (action === "receipt.create") {
       const rs = v.fresh("receipts");
@@ -1929,6 +2211,7 @@ var Core = (() => {
       if (db.rows("receipts").some((x) => lc(x.invoiceNo) === lc(r.invoiceNo) && x.vendorId === r.vendorId && x.type === "Invoice")) bad("This invoice number is already booked for this vendor", "ERROR");
       const ins = v.ups("stock");
       if (!ins.length) bad("Select the items received", "ERROR");
+      const extra = user.permissions.indexOf("master.manage") >= 0 ? Infinity : Math.max(0, Number((_a = settingsOf(db).ExtraReceivePercent) != null ? _a : 5) || 0);
       let sub = 0, tax = 0;
       for (const s of ins) {
         const pl = v.get("poLines", lineKey(po.id, s.itemId, s.brand));
@@ -1936,7 +2219,7 @@ var Core = (() => {
         if (pl.price !== s.price) bad("Receipt price must equal the PO price");
         const it = db.find("items", s.itemId);
         if (s.taxRate !== itemTaxRate(it && it.tax, parseRates(settingsOf(db).TaxRates))) bad("Tax % comes from the Items tab and cannot be changed here", "ERROR");
-        if (!(s.qty > 0) || s.qty > pl.qty - receivedQty(db, po.id, s.itemId, s.brand) + 1e-6) bad("Received quantity is more than the pending PO quantity", "ERROR");
+        if (!(s.qty > 0) || receivedQty(db, po.id, s.itemId, s.brand) + s.qty > pl.qty * (1 + extra / 100) + 1e-6) bad(`${it ? it.name : "Item"}: this is more than the pending PO quantity. Up to ${extra}% extra may be accepted; for more, the Admin has to receive it.`, "ERROR");
         sub += s.qty * s.price;
         tax += s.qty * s.price * s.taxRate / 100;
       }
@@ -1945,15 +2228,40 @@ var Core = (() => {
       const avail = Math.max(0, db.rows("payments").filter((x) => x.poId === po.id && x.kind === "advance").reduce((a, x) => a + x.amount, 0) - db.rows("receipts").filter((x) => x.poId === po.id).reduce((a, x) => a + x.advanceAdjusted, 0));
       const adj = Math.min(r.grandTotal, avail);
       if (Math.abs(r.advanceAdjusted - adj) > 0.01 || Math.abs(r.payable - (r.grandTotal - r.advanceAdjusted)) > 0.01) bad("Advance adjustment is wrong");
-      for (const l of v.ups("poLines")) {
-        const cur = db.find("poLines", l.id);
-        if (!cur || cur.poId !== po.id || !same(cur, l, ["price", "itemId", "brand", "queryNote", "queryStatus"])) bad("Only the PO quantity may change here");
+    }
+    if (action === "receipt.correct") {
+      const rs = v.ups("receipts"), ss = v.ups("stock");
+      const r = rs[0], cur = r && db.find("receipts", r.id);
+      if (rs.length !== 1 || !cur || cur.type !== "Invoice") bad("One receipt at a time");
+      if (cur.accepted && user.permissions.indexOf("master.manage") < 0) bad("Accounts has already accepted this bill. The Admin can correct it.", "ERROR");
+      if (!r.note || r.note === cur.note) bad("Give a reason", "ERROR");
+      if (!same(cur, r, ["poId", "vendorId", "invoiceNo", "invoiceDate", "receivedDate", "dueDate", "invoiceFile"])) bad("Only quantities can be corrected here");
+      if (!ss.length) bad("Nothing was changed", "ERROR");
+      const bal = balances(db);
+      for (const s of ss) {
+        const c2 = db.find("stock", s.id);
+        if (!c2 || c2.type !== "IN" || c2.receiptId !== r.id || !same(c2, s, ["type", "receiptId", "itemId", "brand", "price", "taxRate", "date"])) bad("Invalid stock row");
+        if (!(s.qty >= 0) || s.qty >= c2.qty) bad("A receipt can only be made smaller. If more arrived, receive it as a new delivery.", "ERROR");
+        const k = stockKey(s.itemId, s.brand), item = db.find("items", s.itemId);
+        if (c2.qty - s.qty > (bal[k] || 0) + 1e-6) bad(`Only ${bal[k] || 0} ${item ? item.unit + " of " + item.name : ""} still in stock. The rest was already issued.`, "ERROR");
       }
+      const rows = db.rows("stock").filter((x) => x.receiptId === r.id && x.type === "IN").map((x) => v.get("stock", x.id));
+      const empty = rows.every((x) => !x.qty);
+      const other = empty ? 0 : cur.other || 0;
+      const sub = r23(rows.reduce((a, x) => a + x.qty * x.price, 0)), tax = r23(rows.reduce((a, x) => a + x.qty * x.price * x.taxRate / 100, 0)), grand = r23(sub + tax + other);
+      const near = (a, b) => Math.abs(a - b) <= 0.02;
+      const adj = Math.min(cur.advanceAdjusted, grand);
+      if (r.type !== (empty ? "Cancelled" : "Invoice") || r.accepted !== (empty ? true : cur.accepted) || !near(r.subtotal, sub) || !near(r.taxTotal, tax) || !near(r.other || 0, other) || !near(r.grandTotal, grand) || !near(r.advanceAdjusted, adj) || !near(r.payable, grand - adj)) bad("Totals are wrong", "ERROR");
+      if (paidOn(db, r.id) > r.payable + 0.01) bad("This bill is already paid. Settle the money with the vendor and take the goods out under Stock \u2192 Issue (\u201CReturned to vendor\u201D).", "ERROR");
     }
     if (action === "invoice.accept") {
       for (const r of v.ups("receipts")) {
         const cur = db.find("receipts", r.id);
-        if (!cur || cur.accepted || !r.accepted || !same(cur, r, ["grandTotal", "payable", "poId", "vendorId", "invoiceNo", "type"])) bad("Invoice cannot be accepted");
+        if (!cur || cur.accepted || !r.accepted || !same(cur, r, ["poId", "vendorId", "invoiceNo", "type", "subtotal", "taxTotal"])) bad("Invoice cannot be accepted");
+        const grand = r23(cur.subtotal + cur.taxTotal + (r.other || 0));
+        const held = db.rows("payments").filter((x) => x.kind === "advance" && x.poId === cur.poId).reduce((a, x) => a + x.amount, 0) - db.rows("receipts").filter((x) => x.poId === cur.poId && x.id !== cur.id).reduce((a, x) => a + x.advanceAdjusted, 0);
+        const adj = r23(Math.max(0, Math.min(held, grand)));
+        if (!(grand > 0) || Math.abs(r.grandTotal - grand) > 0.02 || Math.abs(r.advanceAdjusted - adj) > 0.02 || Math.abs(r.payable - (grand - adj)) > 0.02) bad("Bill total does not add up", "ERROR");
       }
     }
     if (action === "opening.add") {
@@ -1968,7 +2276,7 @@ var Core = (() => {
         const r = db.find("receipts", pay.receiptId);
         if (pay.kind !== "invoice" || !r || !r.accepted) bad("Accept the invoice before paying");
         if (!(pay.amount > 0)) bad("Amount must be positive", "ERROR");
-        const paid = db.rows("payments").filter((x) => x.receiptId === r.id).reduce((a, x) => a + x.amount, 0);
+        const paid = paidOn(db, r.id) + v.ups("payments").filter((x) => x !== pay && x.receiptId === r.id).reduce((a, x) => a + x.amount, 0);
         if (paid + pay.amount > r.payable + 0.01) bad("Payment is more than the balance payable", "ERROR");
       }
     }
@@ -1976,6 +2284,22 @@ var Core = (() => {
       for (const l of v.ups("poLines")) {
         const cur = db.find("poLines", l.id);
         if (!cur || !same(cur, l, ["qty", "price", "itemId", "brand", "poId"]) || l.queryStatus !== "Open" || !l.queryNote) bad("Invalid price query", "ERROR");
+      }
+    }
+    if (action === "stock.return") {
+      const bal = {};
+      db.rows("stock").forEach((x) => {
+        if (x.type === "OUT" || x.type === "ADJUST" && x.toDept && x.qty > 0) {
+          const k = stockKey(x.itemId, x.brand);
+          bal[k] = q6((bal[k] || 0) + (x.type === "OUT" ? x.qty : -x.qty));
+        }
+      });
+      for (const s of v.ups("stock")) {
+        const item = db.find("items", s.itemId), k = stockKey(s.itemId, s.brand);
+        if (!item || s.type !== "ADJUST" || !(s.qty > 0) || !s.toDept || !s.note || !s.date) bad("Enter what came back and from where", "ERROR");
+        if (s.price) bad("Stock prices are picked automatically (FIFO); only the quantity can be entered", "ERROR");
+        if (s.qty > (bal[k] || 0) + 1e-6) bad(`Only ${Math.max(0, bal[k] || 0)} ${item.unit} of ${item.name} is out. More cannot come back.`, "ERROR");
+        bal[k] = q6((bal[k] || 0) - s.qty);
       }
     }
     if (action === "stock.issue" || action === "stock.adjust") {
@@ -1995,6 +2319,10 @@ var Core = (() => {
       }
     }
     if (action === "master.manage") {
+      for (const i of v.ups("items")) {
+        const cur = db.find("items", i.id);
+        if (cur && lc(cur.unit) !== lc(i.unit) && db.rows("stock").some((x) => x.itemId === i.id)) bad(`${cur.name} already has stock in ${cur.unit}, so its unit cannot change. Make a new item with the new unit and set this one to not active.`, "ERROR");
+      }
       for (const l of v.ups("poLines")) {
         const cur = db.find("poLines", l.id);
         if (!cur || !same(cur, l, ["qty", "price", "itemId", "brand", "poId", "queryNote", "queryBy"]) || l.queryStatus !== "Resolved") bad("Only the price query can be closed here");
@@ -2041,14 +2369,20 @@ var Core = (() => {
     const used = db.rows(table).reduce((m, r) => Math.max(m, r[key] ? Number(String(r[key]).replace(/\D/g, "")) || 0 : 0), 0);
     return prefix + String(used + 1).padStart(4, "0");
   }
-  function commit(host, db, user, name, rawOps, note) {
+  function commit(host, db, user, name, rawOps, note, rid = "") {
+    const seen = rid ? host.cacheGet("rid:" + user.loginId + ":" + rid) : null;
+    if (seen) {
+      const r = JSON.parse(seen);
+      return { applied: r.applied || [], deleted: r.deleted || [], stamp: host.stamp(), again: true, ...r.applied ? {} : { reload: true } };
+    }
     const spec = ACTIONS[name];
     if (!spec) throw new ApiError("Unknown action " + name);
     need(user, name);
     if (!Array.isArray(rawOps) || rawOps.length > 300) throw new ApiError("Too many changes in one request");
     const ops = rawOps.map((o) => {
       if (!(o.table in TABLES) || TABLES[o.table].kind !== "data") throw new ApiError("Unknown table " + o.table);
-      return { t: o.t, table: o.table, id: o.id, row: o.row ? sanitize(o.table, o.row) : void 0 };
+      const cur = o.t === "upsert" && o.row ? db.find(o.table, String(o.row[def(o.table).id] || "")) : void 0;
+      return { t: o.t, table: o.table, id: o.id, row: o.row ? sanitize(o.table, cur ? { ...clean(cur), _v: void 0, ...o.row } : o.row) : void 0 };
     });
     for (const o of ops) {
       if (spec.tables.indexOf(o.table) < 0) throw new ApiError(`${name} may not change ${o.table}`, "FORBIDDEN");
@@ -2070,64 +2404,66 @@ var Core = (() => {
     const v = new View(db, ops);
     const applied = [];
     const deleted = [];
-    for (const table of APPLY_ORDER) {
-      const bulk = ops.length > 5 && (table === "stock" || table === "items");
-      const queue = [];
-      for (const o of ops) {
-        if (o.table !== table || o.t !== "upsert") continue;
-        const d = def(table);
-        const cur = db.find(table, o.row[d.id]);
-        const e = { ...cur ? clean(cur) : {}, ...o.row };
-        e._v = (cur ? cur._v || 0 : 0) + 1;
-        e._at = now;
-        e._by = user.loginId;
-        if (table === "pos") {
-          if (cur) e.poNo = cur.poNo;
-          else {
-            e.poNo = nextNo(db, "pos", "poNo", "PO-");
-            e.createdBy = user.name;
-            e.department = user.department;
+    db.atomic(() => {
+      for (const table of APPLY_ORDER) {
+        const bulk = ops.length > 5 && (table === "stock" || table === "items");
+        const queue = [];
+        for (const o of ops) {
+          if (o.table !== table || o.t !== "upsert") continue;
+          const d = def(table);
+          const cur = db.find(table, o.row[d.id]);
+          const e = { ...cur ? clean(cur) : {}, ...o.row };
+          e._v = (cur ? cur._v || 0 : 0) + 1;
+          e._at = now;
+          e._by = user.loginId;
+          if (table === "pos") {
+            if (cur) e.poNo = cur.poNo;
+            else {
+              e.poNo = nextNo(db, "pos", "poNo", "PO-");
+              e.createdBy = user.name;
+              e.department = user.department;
+            }
           }
-        }
-        if (table === "receipts") {
-          if (cur) e.grnNo = cur.grnNo;
-          else {
-            e.grnNo = e.type === "Invoice" ? nextNo(db, "receipts", "grnNo", "GRN-") : "";
-            e.createdBy = user.name;
+          if (table === "receipts") {
+            if (cur) e.grnNo = cur.grnNo;
+            else {
+              e.grnNo = e.type === "Invoice" ? nextNo(db, "receipts", "grnNo", "GRN-") : "";
+              e.createdBy = user.name;
+            }
           }
+          if (table === "payments") e.paidBy = user.name;
+          if (table === "stock") e.by = user.name;
+          if (table === "poLines" && o.row.queryStatus === "Open") e.queryBy = user.name;
+          fillNames(db, table, e, v);
+          if (bulk) queue.push(e);
+          else db.put(table, e);
+          applied.push({ table, row: clean(e) });
         }
-        if (table === "payments") e.paidBy = user.name;
-        if (table === "stock") e.by = user.name;
-        if (table === "poLines" && o.row.queryStatus === "Open") e.queryBy = user.name;
-        fillNames(db, table, e, v);
-        if (bulk) queue.push(e);
-        else db.put(table, e);
-        applied.push({ table, row: clean(e) });
+        if (queue.length) db.putAll(table, queue);
       }
-      if (queue.length) db.putAll(table, queue);
-    }
-    for (const o of ops) {
-      if (o.t !== "delete") continue;
-      const rows = db.rows(o.table);
-      const i = rows.findIndex((r) => r.id === o.id);
-      if (i >= 0) {
-        host.remove(def(o.table).sheet, rows[i].__row);
-        const gone = rows[i].__row;
-        rows.splice(i, 1);
-        rows.forEach((r) => {
-          if (r.__row > gone) r.__row -= 1;
-        });
+      for (let i = 0; i < ops.length; i++) {
+        const o = ops[i];
+        if (o.t !== "delete" || ops.some((x, j) => j > i && x.t === "upsert" && x.table === o.table && x.row[def(o.table).id] === o.id)) continue;
+        db.del(o.table, o.id);
+        deleted.push({ table: o.table, id: o.id });
       }
-      deleted.push({ table: o.table, id: o.id });
-    }
+    });
     const poRef = ops.map((o) => o.row ? o.table === "pos" ? o.row.id : o.row.poId : "").filter(Boolean)[0] || "";
     const detail = ops.map((o) => `${o.t} ${o.table}:${o.t === "upsert" ? o.row[def(o.table).id] : o.id}`).join("; ").slice(0, 1500);
-    db.append("log", { id: host.uuid(), time: now, user: user.name, role: user.role, action: name, event: String(note || "").slice(0, 300), ref: poRef, detail });
+    try {
+      if (rid) {
+        const full = JSON.stringify({ applied, deleted });
+        host.cachePut("rid:" + user.loginId + ":" + rid, full.length < 9e4 ? full : "{}", SESSION_TTL);
+      }
+      db.append("log", { id: host.uuid(), time: now, user: user.name, role: user.role, action: name, event: String(note || "").slice(0, 300), ref: poRef, detail });
+    } catch {
+    }
     host.bumpStamp();
     return { applied, deleted, stamp: host.stamp() };
   }
-  function history(db, ref) {
-    return { entries: db.rows("log").filter((r) => r.ref === ref && r.event).map((r) => ({ id: r.id, time: r.time, by: r.user, text: r.event })) };
+  function history(host, ref) {
+    const d = def("log");
+    return { entries: host.findRows(d.sheet, "PO Key", ref).map((r) => fromSheet(d, r)).filter((r) => r.ref === ref && r.event).map((r) => ({ id: r.id, time: r.time, by: r.user, text: r.event })) };
   }
   function upload(host, db, user, req) {
     if (!user.permissions.some((p) => ["advance.pay", "payment.make", "receipt.create", "po.save", "master.manage"].indexOf(p) >= 0)) throw new ApiError("Not allowed to upload", "FORBIDDEN");
@@ -2171,11 +2507,13 @@ var Core = (() => {
     });
     if (u.password) host.cacheRemove("fail:" + lc(id));
   }
-  function changePassword(db, user, req) {
+  function changePassword(host, db, user, req) {
     const u = db.rows("users").find((r) => r.loginId === user.loginId);
     if (hashPw(u.loginId, String(req.oldPassword)) !== u.password && u.password !== String(req.oldPassword)) throw new ApiError("Current password is wrong");
     if (String(req.newPassword || "").length < 6) throw new ApiError("New password must be at least 6 characters");
-    db.put("users", { ...u, password: hashPw(u.loginId, String(req.newPassword)) });
+    const next = { ...u, password: hashPw(u.loginId, String(req.newPassword)) };
+    db.put("users", next);
+    host.cachePut("sess:" + req.token, sessionOf(next), SESSION_TTL);
   }
   function handle(host, req) {
     try {
@@ -2195,20 +2533,23 @@ var Core = (() => {
           host.cachePut("sess:" + req.token, who, SESSION_TTL);
           return { ok: true, stamp: host.stamp() };
         }
-        case "bootstrap":
+        case "bootstrap": {
+          const d = fresh(), b = bootstrap(host, d, authenticate(host, d, req.token), !!req.all, false);
+          if (!b.todo) return { ok: true, ...b };
           return { ok: true, ...host.withLock(() => {
-            const d = fresh();
-            return bootstrap(host, d, authenticate(host, d, req.token), !!req.all);
+            const d2 = fresh();
+            return bootstrap(host, d2, authenticate(host, d2, req.token), !!req.all);
           }) };
+        }
         case "commit":
           return { ok: true, ...host.withLock(() => {
             const d = fresh();
-            return commit(host, d, authenticate(host, d, req.token), String(req.name), req.ops, req.note);
+            return commit(host, d, authenticate(host, d, req.token), String(req.name), req.ops, req.note, String(req.rid || "").slice(0, 60));
           }) };
         case "history": {
           const d = fresh();
           authenticate(host, d, req.token);
-          return { ok: true, ...history(d, String(req.ref)) };
+          return { ok: true, ...history(host, String(req.ref)) };
         }
         case "upload":
           return { ok: true, ...host.withLock(() => {
@@ -2216,13 +2557,15 @@ var Core = (() => {
             return upload(host, d, authenticate(host, d, req.token), req);
           }) };
         case "file": {
-          authenticate(host, fresh(), req.token);
+          const d = fresh(), id = String(req.fileId || "");
+          authenticate(host, d, req.token);
+          if (!id || !(d.rows("receipts").some((r) => r.invoiceFile === id) || d.rows("payments").some((r) => r.screenshot === id) || d.rows("pos").some((r) => r.poFile === id))) throw new ApiError("This file is not part of the system", "FORBIDDEN");
           return { ok: true, ...host.readFile(String(req.fileId)) };
         }
         case "changePassword":
           return host.withLock(() => {
             const d = fresh();
-            changePassword(d, authenticate(host, d, req.token), req);
+            changePassword(host, d, authenticate(host, d, req.token), req);
             return { ok: true };
           });
         case "users.list": {

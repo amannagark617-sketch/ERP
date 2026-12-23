@@ -1,8 +1,9 @@
 import { Fragment, ReactNode, useState } from 'react';
 import { actions, useAuth, useStore } from '../store';
-import { lineName, paidTotal, poOf, receiptBalance, vendorAccount, vendorOf } from '../domain';
-import { Badge, Card, DateInput, Empty, Field, FileLink, Link, PayForm, Stat, run, Table } from '../ui';
-import { addDays, fmtDate, inr, inr0, today } from '../utils';
+import { lineName, poOf, receiptBalance, vendorAccount, vendorOf } from '../domain';
+import { Badge, Card, DateInput, Empty, Field, FileLink, Link, Older, PayForm, SaveButton, Stat, ask, run, sure, Table } from '../ui';
+import { addDays, fmtDate, inr, inr0, round2, today } from '../utils';
+import { cfg } from '../config';
 import { Receipt } from '../types';
 
 export default function Accounts() {
@@ -10,6 +11,7 @@ export default function Accounts() {
   const { can: perm, role } = useAuth();
   const [paying, setPaying] = useState<string>();
   const [advPay, setAdvPay] = useState<string>();
+  const [shown, setShown] = useState(40);
   const canPay = perm('payment.make'), canAccept = perm('invoice.accept'), canAdv = perm('advance.pay'), canOpen = perm('opening.add');
 
   const open = s.receipts.filter(r => r.accepted && receiptBalance(s, r) > 0).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
@@ -19,6 +21,15 @@ export default function Accounts() {
   const advReq = s.pos.filter(p => p.advanceStatus === 'Requested');
   const toAccept = s.receipts.filter(r => !r.accepted);
   const sum = (a: Receipt[]) => a.reduce((x, r) => x + receiptBalance(s, r), 0);
+
+  /** The total on the paper bill is compared with the goods received; a difference must be explained, not overlooked. */
+  const accept = async (r: Receipt) => {
+    const v = await ask({ title: `Accept invoice ${r.invoiceNo}`, text: `Goods received with tax: ${inr(r.grandTotal)}`, yes: 'Accept', fields: [{ key: 'total', label: 'Total printed on the bill', value: String(r.grandTotal), required: true }] });
+    if (!v) return;
+    const total = Number(v.total.replace(/[₹,\s]/g, '')), diff = round2(total - r.grandTotal);
+    if (Math.abs(diff) > cfg.tolerance && !(await sure(`The bill is ${inr(Math.abs(diff))} ${diff > 0 ? 'more' : 'less'}`, diff > 0 ? 'Book the difference as freight / other charges? If a price is wrong, cancel and ask the vendor for a correct bill.' : 'Book the difference as a discount? If goods are missing, cancel and let the store correct the receipt.', 'Book it'))) return;
+    await run(() => actions.acceptInvoice(r.id, total), 'Invoice accepted');
+  };
 
   const table = (rows: Receipt[]): ReactNode => rows.length === 0 ? <Empty>Nothing pending.</Empty> : (
     <Table><table>
@@ -65,15 +76,15 @@ export default function Accounts() {
           const rows = s.vendors.map(v => ({ v, a: vendorAccount(s, v.id) })).filter(({ a }) => a.billed || a.paid || a.pendingDelivery)
             .sort((x, y) => y.a.toPay - x.a.toPay || y.a.pendingDelivery - x.a.pendingDelivery);
           if (!rows.length) return <Empty>No vendor activity yet.</Empty>;
-          const tot = rows.reduce((t0, { a }) => ({ billed: t0.billed + a.billed, paid: t0.paid + a.paid, toPay: t0.toPay + a.toPay, pend: t0.pend + a.pendingDelivery }), { billed: 0, paid: 0, toPay: 0, pend: 0 });
+          const tot = rows.reduce((t0, { a }) => ({ billed: t0.billed + a.billed, paid: t0.paid + a.paid, toPay: t0.toPay + a.toPay, adv: t0.adv + a.advanceHeld, pend: t0.pend + a.pendingDelivery }), { billed: 0, paid: 0, toPay: 0, adv: 0, pend: 0 });
           return (
             <Table><table>
-              <thead><tr><th>Vendor</th><th className="r">Billed</th><th className="r">Paid</th><th className="r">Pending to pay</th><th className="r">Goods pending from vendor</th><th>Status</th></tr></thead>
+              <thead><tr><th>Vendor</th><th className="r">Billed</th><th className="r">Paid</th><th className="r">To pay</th><th className="r">Advance held</th><th className="r">Goods to come</th><th>Status</th></tr></thead>
               <tbody>{rows.map(({ v, a }) => (
-                <tr key={v.id}><td>{v.name}</td><td className="r">{inr(a.billed)}</td><td className="r">{inr(a.paid)}</td><td className={'r' + (a.toPay ? ' bad' : '')}>{inr(a.toPay)}</td><td className="r">{inr(a.pendingDelivery)}</td>
+                <tr key={v.id}><td>{v.name}</td><td className="r">{inr(a.billed)}</td><td className="r">{inr(a.paid)}</td><td className={'r' + (a.toPay ? ' bad' : '')}>{inr(a.toPay)}</td><td className="r">{a.advanceHeld ? inr(a.advanceHeld) : ''}</td><td className="r">{a.pendingDelivery ? inr(a.pendingDelivery) : ''}</td>
                   <td>{a.toPay === 0 ? <span className="ok">{a.billed ? 'Paid up' : a.paid ? 'Advance paid' : '—'}</span> : a.paid > 0 ? <span className="bad">Part paid</span> : <span className="bad">Unpaid</span>}</td></tr>
               ))}
-              <tr className="tot"><td>Total</td><td className="r">{inr(tot.billed)}</td><td className="r">{inr(tot.paid)}</td><td className="r">{inr(tot.toPay)}</td><td className="r">{inr(tot.pend)}</td><td></td></tr></tbody>
+              <tr className="tot"><td>Total</td><td className="r">{inr(tot.billed)}</td><td className="r">{inr(tot.paid)}</td><td className="r">{inr(tot.toPay)}</td><td className="r">{inr(tot.adv)}</td><td className="r">{inr(tot.pend)}</td><td></td></tr></tbody>
             </table></Table>
           );
         })()}
@@ -94,7 +105,7 @@ export default function Accounts() {
         )}
       </Card>
 
-      <Card title="Invoices to accept (manual receipt + Tally entry)">
+      <Card title="Invoices to accept">
         {toAccept.length === 0 ? <Empty>No invoices waiting.</Empty> : (
           <Table><table>
             <thead><tr><th>Invoice</th><th>PO</th><th>Vendor</th><th>Items</th><th className="r">Grand total</th><th className="r">Advance adj.</th><th className="r">Payable</th><th></th></tr></thead>
@@ -103,7 +114,7 @@ export default function Accounts() {
               return <tr key={r.id}><td>{r.invoiceNo}<br /><span className="mut">{fmtDate(r.invoiceDate)}</span></td><td>{po && <Link to={`/pos/${po.id}`}>{po.poNo}</Link>}</td><td>{vendorOf(s, r.vendorId)?.name}</td>
                 <td className="mut">{r.lines.map(l => `${lineName(s, l)} × ${l.qty}`).join(', ')}</td>
                 <td className="r">{inr(r.grandTotal)}</td><td className="r">{inr(r.advanceAdjusted)}</td><td className="r">{inr(r.payable)}</td>
-                <td className="r">{canAccept && <button className="btn sm primary" onClick={() => run(() => actions.acceptInvoice(r.id))}>Accept &amp; book</button>} <FileLink id={r.invoiceFile} label="Invoice copy" /></td></tr>;
+                <td className="r">{canAccept && <button className="btn sm primary" onClick={() => accept(r)}>Accept</button>} <FileLink id={r.invoiceFile} label="Invoice copy" /></td></tr>;
             })}</tbody>
           </table></Table>
         )}
@@ -120,7 +131,7 @@ export default function Accounts() {
         {s.payments.length === 0 ? <Empty>No payments yet.</Empty> : (
           <Table><table>
             <thead><tr><th>Date</th><th>Type</th><th>Vendor</th><th>Reference</th><th className="r">Amount</th><th>Screenshot</th></tr></thead>
-            <tbody>{[...s.payments].sort((a, b) => b.date.localeCompare(a.date)).map(p => {
+            <tbody>{[...s.payments].sort((a, b) => b.date.localeCompare(a.date)).slice(0, shown).map(p => {
               const po = poOf(s, p.poId ?? '');
               const r = s.receipts.find(x => x.id === p.receiptId);
               return <tr key={p.id}><td className="nw">{fmtDate(p.date)}</td><td>{p.kind}</td><td>{vendorOf(s, r?.vendorId ?? po?.vendorId ?? '')?.name}</td>
@@ -128,18 +139,17 @@ export default function Accounts() {
             })}</tbody>
           </table></Table>
         )}
-        <p className="mut">Total paid across the POs shown: {inr(s.pos.reduce((a, p) => a + paidTotal(s, p.id), 0))}</p>
+        {s.payments.length > shown && <button className="btn" onClick={() => setShown(shown + 100)}>Show more ({s.payments.length - shown} left)</button>}
+        <Older />
       </Card>
     </>
   );
 }
 
 function AdvPay({ po, poNo, amount, done }: { po: string; poNo: string; amount: number; done: () => void }) {
-  const [full, setFull] = useState(false);
   return (
-    <PayForm defaultAmount={amount} folder={poNo} requireShot onCancel={done} submitLabel="Mark paid"
-      extra={<Field label="Mark PO as"><select value={full ? 'f' : 'a'} onChange={e => setFull(e.target.value === 'f')}><option value="a">Advance Paid</option><option value="f">Fully Paid</option></select></Field>}
-      onSubmit={async (a, d, shot) => { if (await run(() => actions.payAdvance(po, a, d, full, shot))) done(); }} />
+    <PayForm max={amount} defaultAmount={amount} folder={poNo} requireShot onCancel={done} submitLabel="Mark paid"
+      onSubmit={async (a, d, shot) => { if (await run(() => actions.payAdvance(po, a, d, false, shot))) done(); }} />
   );
 }
 
@@ -158,7 +168,7 @@ function OpeningForm() {
         <Field label="Amount"><input type="number" min={0} value={amount || ''} onChange={e => setAmount(+e.target.value)} /></Field>
         <Field label="Due date"><DateInput value={due} onChange={setDue} /></Field>
       </div>
-      <button className="btn" onClick={() => run(() => actions.addOpening(vendorId, ref, amount, due)).then(ok => { if (ok) { setRef(''); setAmount(0); } })}>Add balance</button>
+      <SaveButton className="btn" onClick={() => run(() => actions.addOpening(vendorId, ref, amount, due), 'Old balance added').then(ok => { if (ok) { setRef(''); setAmount(0); } })}>Add balance</SaveButton>
     </details>
   );
 }

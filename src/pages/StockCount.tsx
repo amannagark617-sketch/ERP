@@ -4,7 +4,7 @@ import { brandsInStock, knownBrands, stockOnHand } from '../domain';
 import { QtyHelp } from '../QtyHelp';
 import { q6 } from '../shared/pack';
 import { stockKey } from '../shared/keys';
-import { Card, DateInput, Empty, Field, ItemPicker, SearchBox, Table, run, sure, toast } from '../ui';
+import { Card, DateInput, Empty, Field, ItemPicker, SaveButton, SearchBox, Table, run, sure, toast } from '../ui';
 import { num, today } from '../utils';
 import { itemOf } from '../domain';
 import { categoriesOf, groupsOf, matches } from './Stock';
@@ -41,7 +41,7 @@ export function StockCount() {
           <label className="check"><input type="checkbox" checked={all} onChange={e => setAll(e.target.checked)} /> Also items with no stock</label>
         </div>
         {!list.length ? <Empty>Nothing to count here.</Empty> : <Table><table>
-          <thead><tr><th>Item</th><th className="r">System</th><th className="r">Counted</th><th className="r">Difference</th></tr></thead>
+          <thead><tr><th>Item</th><th className="r">In app</th><th className="r">Counted</th><th className="r">Difference</th></tr></thead>
           <tbody>{list.slice(0, limit).map(({ i, brand, k }) => {
             const have = stockOnHand(s, i.id, brand), t = typed[k], d = t ? q6(t.counted - t.book) : 0;
             return <tr key={k} className={t ? 'picked' : ''}><td><b>{i.name}</b>{brand && <span className="brandtag">{brand}</span>}{i.code && <div className="mut small">{i.code}</div>}</td><td className="r nw">{num(have)} {i.unit}</td>
@@ -58,8 +58,8 @@ export function StockCount() {
   );
 }
 
-const REASONS = ['Returned from production', 'Damaged / scrap', 'Found in store', 'Opening stock', 'Free sample received'];
-/** One item in or out without a PO: a return, damage, opening stock. */
+const REASONS = ['Damaged / scrap', 'Found in store', 'Opening stock', 'Free sample received'];
+/** One item in or out without a PO: damage, found, opening stock. */
 function AddRemove() {
   const s = useStore();
   const [itemId, setItemId] = useState(''), [brand, setBrand] = useState(''), [dir, setDir] = useState(1), [qty, setQty] = useState(''), [note, setNote] = useState(''), [date, setDate] = useState(today());
@@ -75,7 +75,7 @@ function AddRemove() {
           <Field label="Reason"><input list="adj-why" value={note} onChange={e => setNote(e.target.value)} /><datalist id="adj-why">{REASONS.map(r => <option key={r} value={r} />)}</datalist></Field>
           <Field label="Date"><DateInput value={date} onChange={setDate} /></Field>
         </div>
-        <button className="btn primary" disabled={!(+qty > 0) || !note.trim()} onClick={async () => { if (await run(() => actions.adjustStock(itemId, brand, dir * +qty, note, date), 'Stock updated')) { setItemId(''); setQty(''); setNote(''); setBrand(''); } }}>Save</button>
+        <SaveButton disabled={!(+qty > 0) || !note.trim()} onClick={async () => { if (await run(() => actions.adjustStock(itemId, brand, dir * +qty, note, date), 'Stock updated')) { setItemId(''); setQty(''); setNote(''); setBrand(''); } }}>Save</SaveButton>
       </>}
     </Card>
   );

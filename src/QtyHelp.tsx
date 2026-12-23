@@ -7,6 +7,13 @@ import { num } from './utils';
 
 const MEASURED = /^(mtr|mtrs|m|meter|metre|kg|kgs|ltr|sq ?ft|sq ?mtr|yard|yds?)$/i;
 
+/** How much one scan stands for: a roll with a known size counts as the whole roll; loose metres and kilos must be typed (0). */
+export const scanStep = (item?: Item): number => {
+  if (!item) return 1;
+  const p = parsePack(item.pack, item.unit);
+  return p?.kind === 'big' ? p.size : MEASURED.test(item.unit.trim()) ? 0 : 1;
+};
+
 /**
  * Small button next to a quantity: count in rolls, kg or cut pieces and get the stock unit.
  * `cut` = cut pieces make sense here (issuing, counting), not when buying whole sheets.
@@ -17,7 +24,7 @@ export function QtyHelp({ item, onQty, cut = false }: { item?: Item; onQty: (qty
   const p = parsePack(item.pack, item.unit);
   if (p?.kind === 'area' && !cut) return null;
   if (!p && !MEASURED.test(item.unit.trim())) return null;
-  const label = p?.kind === 'area' ? 'Cut size' : p ? `In ${p.name}` : 'Add up';
+  const label = p?.kind === 'area' ? 'Cut size' : p ? `Count in ${p.name}` : 'Add sizes';
   return (
     <>
       <button type="button" className="btn sm qh" aria-label={`${label}: ${item.name}`} onClick={() => setOpen(true)}>{label}</button>
