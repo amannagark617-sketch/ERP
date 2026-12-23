@@ -27,7 +27,7 @@ export default function Stock({ tab }: { tab?: string }) {
     can('stock.adjust') && { id: 'count', label: 'Count' },
     { id: 'order', label: 'To order', count: toOrder },
     { id: 'reports', label: 'Reports' },
-    (can('receipt.create') || can('stock.issue') || can('master.manage')) && { id: 'labels', label: 'Labels' },
+    can('master.manage') && { id: 'labels', label: 'Labels' },
   ].filter(Boolean)) as { id: Tab; label: string; count?: number }[];
   const cur = tabs.find(t => t.id === tab)?.id ?? 'hand';
   return (

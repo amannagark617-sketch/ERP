@@ -134,7 +134,7 @@ export function PrintLabels() {
   const [q, setQ] = useState('');
   const [n, setN] = useState<Record<string, number>>({});
   const [busy, setBusy] = useState(false);
-  if (!can('receipt.create') && !can('stock.issue') && !can('master.manage')) return null;
+  if (!can('master.manage')) return null; // only the Admin makes QR labels
   const all = s.items.filter(i => i.active).flatMap(i => { const bs = allBrands(s, i.id); return (bs.length ? bs : ['']).map(brand => ({ itemId: i.id, brand, code: labelCode(i.id, brand) })); });
   const list = all.filter(p => !q || `${lineName(s, p)} ${itemOf(s, p.itemId)?.code ?? ''}`.toLowerCase().includes(q.toLowerCase()));
   const chosen = all.filter(p => n[p.code] > 0);
