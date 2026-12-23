@@ -92,7 +92,7 @@ export function planImport(s: AppState, text: string): ImportPlan {
       brands.add(key(row.name) + '|' + key(row.brand));
       const it = byName.get(key(row.name));
       if (!row.qty) continue;
-      if (it && moved.has(it.id)) plan.problems.push({ line, text: `${row.name}: already has stock entries, so its quantity is not touched. Use Stock → Count instead.` });
+      if (it && moved.has(it.id)) plan.problems.push({ line, text: `${row.name}: already has stock entries, so its quantity is not touched. Use Stock → More → Count stock instead.` });
       else plan.opening.push({ row, item: it });
       continue;
     }
@@ -116,7 +116,7 @@ export function planImport(s: AppState, text: string): ImportPlan {
     else if (Object.keys(patchOf(row, item)).length) plan.change.push({ row, item });
     else plan.same++;
     if (row.qty) {
-      if (item && moved.has(item.id)) plan.problems.push({ line, text: `${row.name}: already has stock entries, so its quantity is not touched. Use Stock → Count instead.` });
+      if (item && moved.has(item.id)) plan.problems.push({ line, text: `${row.name}: already has stock entries, so its quantity is not touched. Use Stock → More → Count stock instead.` });
       else { plan.opening.push({ row, item }); if (!row.price) plan.problems.push({ line, text: `${row.name}: no price – its stock value will show as “no cost”` }); }
     }
   }

@@ -1,11 +1,11 @@
 import { Fragment, useMemo, useState } from 'react';
 import { Plus, Upload } from 'lucide-react';
 import { actions, useAuth, useStore } from '../store';
-import { cheapestPerBrand, hasStockEntries, knownBrands, offersFor, lineName, poOf, vendorOf } from '../domain';
+import { fifo, hasStockEntries, knownBrands, offersFor, lineName, poOf, vendorOf } from '../domain';
 import { normBrand, sameBrand } from '../shared/keys';
-import { Badge, Card, DateInput, Empty, Field, Link, PageHead, SearchBox, SaveButton, Stat, Table, run, sure, toast } from '../ui';
+import { Badge, Card, DateInput, Empty, Field, Link, PageHead, SearchBox, SaveButton, Stat, Table, run, sure, tap, toast } from '../ui';
 import { openingValue, planImport } from '../importItems';
-import { categoriesOf, groupsOf, matches } from './Stock';
+import { ItemHistory, categoriesOf, groupsOf, matches } from './Stock';
 import { inr, today } from '../utils';
 import { Item } from '../types';
 import Scanner from '../Scanner';
@@ -17,7 +17,8 @@ export default function ItemsPrices() {
   const { can } = useAuth();
   const ho = can('master.manage');
   const [q, setQ] = useState('');
-  const [open, setOpen] = useState<string>();
+  const [open, setOpen] = useState<string>(), [info, setInfo] = useState('');
+  const flip = (id: string) => { setInfo(info === id ? '' : id); setOpen(undefined); };
   const [group, setGroup] = useState(''), [cat, setCat] = useState(''), [limit, setLimit] = useState(50), [importing, setImporting] = useState(false);
   const [adding, setAdding] = useState(false);
   const [showInactive, setShowInactive] = useState(false);
@@ -49,20 +50,17 @@ export default function ItemsPrices() {
         </div>
         {list.length === 0 ? <Empty>{s.items.length === 0 ? 'No items yet. Add one, or import your Excel list.' : 'No items found.'}</Empty> : (
           <Table><table>
-            <thead><tr><th>Item</th><th>Unit</th><th>Vendors, cheapest first</th>{ho && <th></th>}</tr></thead>
+            <thead><tr><th>Item</th><th>Unit</th><th>Best price</th>{ho && <th></th>}</tr></thead>
             <tbody>{list.slice(0, limit).map(i => {
               const offers = offersFor(s, i.id);
-              const best = cheapestPerBrand(offers);
               return (
-                <Fragment key={i.id}><tr>
-                  <td><b>{i.name}</b> {!i.active && <Badge>Archived</Badge>}<div className="mut small">{[i.code, i.group, i.category].filter(Boolean).join(' · ')}</div></td>
+                <Fragment key={i.id}><tr {...tap(() => flip(i.id))}>
+                  <td><button className="linkish" aria-expanded={info === i.id} onClick={() => flip(i.id)}>{i.name}</button> {!i.active && <Badge>Archived</Badge>}<div className="mut small">{[i.code, i.group, i.category].filter(Boolean).join(' · ')}</div></td>
                   <td>{i.unit}</td>
-                  <td>{offers.length === 0 ? <span className="mut">No vendor yet</span> : <div>{offers.map(o => {
-                    const star = best.get(o.brand.toLowerCase()) === o && offers.filter(x => sameBrand(x.brand, o.brand)).length > 1;
-                    return <div key={o.vendor.id + '|' + o.brand}><b>{inr(o.price)}</b> {o.vendor.name}{o.brand && <span className="brandtag">{o.brand}</span>}{star && <span className="ok"> cheapest</span>}</div>;
-                  })}</div>}</td>
-                  {ho && <td className="r"><button className="btn sm" aria-expanded={open === i.id} onClick={() => setOpen(open === i.id ? undefined : i.id)}>{open === i.id ? 'Close' : 'Edit'}</button></td>}
+                  <td>{!offers.length ? <span className="mut">No vendor yet</span> : <><b>{inr(offers[0].price)}</b> {offers[0].vendor.name}{offers.length > 1 && <span className="mut small"> +{offers.length - 1} more</span>}</>}</td>
+                  {ho && <td className="r"><button className="btn sm" aria-expanded={open === i.id} onClick={() => { setOpen(open === i.id ? undefined : i.id); setInfo(''); }}>{open === i.id ? 'Close' : 'Edit'}</button></td>}
                 </tr>
+                {info === i.id && <tr className="detail"><td colSpan={4} className="wide"><ItemHistory item={i} f={fifo(s)} /></td></tr>}
                 {open === i.id && ho && <tr className="detail"><td colSpan={4} className="wide"><PriceEditor item={i} /></td></tr>}</Fragment>
               );
             })}</tbody>

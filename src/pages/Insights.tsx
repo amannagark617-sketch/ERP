@@ -21,7 +21,6 @@ export function QuickActions() {
     can('receipt.create') && sees('Goods Receipt') && btn('/receipts', 'Receive goods', true),
     can('stock.issue') && sees('Stock') && btn('/stock/issue', 'Issue stock'),
     (can('payment.make') || can('invoice.accept')) && sees('Accounts') && btn('/accounts', 'Payments & invoices', true),
-    can('master.manage') && sees('Items & Prices') && btn('/items', 'Items & prices'),
   ].filter(Boolean);
   if (!list.length) return null;
   return <div className="row quick" style={{ marginBottom: 16 }}>{list}</div>;

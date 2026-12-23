@@ -5,9 +5,9 @@ import {
   advancePaid, displayStatus, invoicesOf, isDelayed, itemName, lineName, outstanding, paidTotal, pendingQty, pendingValue, poValue,
   receiptBalance, receiptPaid, receivedQty, receivedValue, vendorOf,
 } from '../domain';
-import { Badge, Card, Empty, FileLink, Link, Older, PayForm, SaveButton, Stat, ask, go, run, Table, toast } from '../ui';
+import { Badge, Card, Empty, FileLink, Link, More, Older, PayForm, SaveButton, Stat, ask, go, run, Table, toast } from '../ui';
 import { CorrectReceipt } from './ReceiptForm';
-import { fmtDate, inr } from '../utils';
+import { fmtDate, inr, num } from '../utils';
 import { HistoryEntry } from '../types';
 
 export default function PoDetail({ id }: { id: string }) {
@@ -70,35 +70,6 @@ export default function PoDetail({ id }: { id: string }) {
         </div>
       </div>
 
-      <Card title="Details">
-        <div className="form2">
-          <p><b>Vendor:</b> {vendor.name} {vendor.msme && <Badge>MSME</Badge>}<br /><span className="mut">{vendor.contact} · {vendor.email} · {vendor.whatsapp}</span>
-            {vendor.msme && <><br /><span className="mut">Udyam: {vendor.udyamNo || '—'} ({vendor.msmeType || 'type not set'})</span></>}<br /><span className="mut">GSTIN {vendor.gstin || '—'} · {vendor.city}</span></p>
-          <p><b>PO date:</b> {fmtDate(po.date)}<br /><b>Expected delivery:</b> {fmtDate(po.expectedDate)}</p>
-          <p><b>Created by:</b> {po.createdBy} ({po.department})<br /><b>Advance:</b> {po.advanceRequired ? inr(po.advanceAmount) : 'Not required'}<br />{po.sentVia && <><b>Sent via:</b> {po.sentVia} to {po.sentTo}</>}{po.poFile && <><br /><b>PO copy sent:</b> <FileLink id={po.poFile} label="Open PDF" /></>}</p>
-        </div>
-        <p><b>Terms &amp; conditions:</b> {po.terms || <span className="mut">None</span>}</p>
-      </Card>
-
-      <Card title="Items">
-        <Table><table>
-          <thead><tr><th>Item</th><th>Brand</th><th className="r">Price</th><th className="r">PO qty</th><th className="r">Received</th><th className="r">Pending</th><th className="r">Amount</th><th className="r">Pending value</th></tr></thead>
-          <tbody>{po.lines.map(l => (
-            <tr key={l.itemId + '|' + l.brand}><td>{itemName(s, l.itemId)}</td><td>{l.brand || <span className="mut">—</span>}</td><td className="r">{inr(l.price)}</td><td className="r">{l.qty}</td>
-              <td className="r">{receivedQty(s, po.id, l.itemId, l.brand)}</td><td className={'r' + (sent && pendingQty(s, po, l) > 0 ? ' bad' : '')}>{pendingQty(s, po, l)}</td><td className="r">{inr(l.qty * l.price)}</td><td className="r">{pendingQty(s, po, l) > 0 ? inr(pendingQty(s, po, l) * l.price) : ''}</td></tr>
-          ))}<tr className="tot"><td colSpan={6} className="r">Total before tax</td><td className="r">{inr(poValue(po))}</td><td className="r">{inr(pendingValue(s, po))}</td></tr></tbody>
-        </table></Table>
-      </Card>
-
-      {money && <Card title="Payment tracking">
-        <div className="grid">
-          <Stat label="PO value" value={inr(poValue(po))} />
-          <Stat label="Received (as per invoices)" value={inr(receivedValue(s, po.id))} sub={sent && pendingTotal > 0 ? `${pendingTotal} unit(s) still pending · ${inr(pendingValue(s, po))} before tax` : undefined} />
-          <Stat label="Already paid" value={inr(paidTotal(s, po.id))} sub={`of which advance ${inr(advancePaid(s, po.id))}`} />
-          <Stat label="Outstanding payable" value={inr(outstanding(s, po.id))} tone={outstanding(s, po.id) ? 'amber' : 'green'} />
-        </div>
-      </Card>}
-
       {/* ---- Role actions ---- */}
       {can('po.save') && (po.status === 'Draft' || po.status === 'Rejected') && (
         <Card title="Next step">
@@ -130,13 +101,16 @@ export default function PoDetail({ id }: { id: string }) {
         <Card title="Send PO to vendor">
           {po.advanceStatus === 'Requested' ? <div className="note">Waiting for Accounts to pay the advance before the PO can go to the vendor.</div> : (
             <>
-              <p className="mut">Send the PDF to the vendor, then press “Mark sent”.</p>
+              <p className="mut">1. Send the PDF</p>
               <div className="row">
                 <button className="btn" onClick={share}>Share PDF</button>
-                <a className="btn" target="_blank" rel="noreferrer" href={`mailto:${vendor.email}?subject=${encodeURIComponent('Purchase Order ' + po.poNo)}&body=${encodeURIComponent(poText + '\n\n(PO PDF attached)')}`}>Open email</a>
-                <button className="btn primary" disabled={pdfBusy} onClick={() => markSent('Email')}>Mark sent via Email</button>
                 <a className="btn" target="_blank" rel="noreferrer" href={wa(poText)}>Open WhatsApp</a>
-                <button className="btn primary" disabled={pdfBusy} onClick={() => markSent('WhatsApp')}>Mark sent via WhatsApp</button>
+                <a className="btn" target="_blank" rel="noreferrer" href={`mailto:${vendor.email}?subject=${encodeURIComponent('Purchase Order ' + po.poNo)}&body=${encodeURIComponent(poText + '\n\n(PO PDF attached)')}`}>Open email</a>
+              </div>
+              <p className="mut">2. Then tell the app how you sent it</p>
+              <div className="row">
+                <button className="btn primary" disabled={pdfBusy} onClick={() => markSent('WhatsApp')}>Sent on WhatsApp</button>
+                <button className="btn primary" disabled={pdfBusy} onClick={() => markSent('Email')}>Sent by email</button>
               </div>
             </>
           )}
@@ -146,8 +120,26 @@ export default function PoDetail({ id }: { id: string }) {
         <Card title="Receive goods"><button className="btn primary" onClick={() => go(`/receipts/${po.id}/new`)}>Receive goods</button></Card>
       )}
 
-      <Card title="Goods received">
-        {invoicesOf(s, po.id).length === 0 ? <Empty>No goods received yet.</Empty> : (
+      <Card title={<>{vendor.name} {vendor.msme && <Badge>MSME</Badge>}</>} actions={<span className="mut">Expected {fmtDate(po.expectedDate)}</span>}>
+        <Table><table>
+          <thead><tr><th>Item</th><th className="r">Price</th><th className="r">Ordered</th><th className="r">Received</th><th className="r">To come</th><th className="r">Amount</th></tr></thead>
+          <tbody>{po.lines.map(l => (
+            <tr key={l.itemId + '|' + l.brand}><td>{itemName(s, l.itemId)}{l.brand && <span className="brandtag">{l.brand}</span>}</td><td className="r">{inr(l.price)}</td><td className="r">{num(l.qty)}</td>
+              <td className="r">{num(receivedQty(s, po.id, l.itemId, l.brand))}</td><td className={'r' + (sent && pendingQty(s, po, l) > 0 ? ' bad' : '')}>{num(pendingQty(s, po, l))}</td><td className="r">{inr(l.qty * l.price)}</td></tr>
+          ))}<tr className="tot"><td colSpan={5} className="r">Total before tax</td><td className="r">{inr(poValue(po))}</td></tr></tbody>
+        </table></Table>
+      </Card>
+
+      {money && (sent || paidTotal(s, po.id) > 0) && <Card title="Payment">
+        <div className="grid">
+          <Stat label="Goods received" value={inr(receivedValue(s, po.id))} sub={sent && pendingTotal > 0 ? `${inr(pendingValue(s, po))} still to come` : undefined} />
+          <Stat label="Paid" value={inr(paidTotal(s, po.id))} sub={`of which advance ${inr(advancePaid(s, po.id))}`} />
+          <Stat label="To pay" value={inr(outstanding(s, po.id))} tone={outstanding(s, po.id) ? 'amber' : 'green'} />
+        </div>
+      </Card>}
+
+      {invoicesOf(s, po.id).length > 0 && <Card title="Goods received">
+        {(
           <Table><table>
             <thead><tr><th>GRN</th><th>Invoice</th><th>Received</th><th className="r">Invoice total</th>{money && <><th className="r">Advance adj.</th><th className="r">Payable</th><th className="r">Paid</th><th className="r">Balance</th></>}<th>Accounts</th><th>Invoice copy</th>{can('receipt.correct') && <th></th>}</tr></thead>
             <tbody>{invoicesOf(s, po.id).map(r => (
@@ -158,7 +150,7 @@ export default function PoDetail({ id }: { id: string }) {
             ))}</tbody>
           </table></Table>
         )}
-      </Card>
+      </Card>}
 
       {queries.length > 0 && (
         <Card title="Price queries to the Admin">
@@ -166,11 +158,23 @@ export default function PoDetail({ id }: { id: string }) {
         </Card>
       )}
 
+      <More title="Vendor, terms and history">
+      <Card title="Details">
+        <div className="form2">
+          <p><b>Vendor:</b> {vendor.name}<br /><span className="mut">{vendor.contact} · {vendor.email} · {vendor.whatsapp}</span>
+            {vendor.msme && <><br /><span className="mut">Udyam: {vendor.udyamNo || '—'} ({vendor.msmeType || 'type not set'})</span></>}<br /><span className="mut">GSTIN {vendor.gstin || '—'} · {vendor.city}</span></p>
+          <p><b>PO date:</b> {fmtDate(po.date)}<br /><b>Expected delivery:</b> {fmtDate(po.expectedDate)}</p>
+          <p><b>Created by:</b> {po.createdBy} ({po.department})<br /><b>Advance:</b> {po.advanceRequired ? inr(po.advanceAmount) : 'Not required'}<br />{po.sentVia && <><b>Sent via:</b> {po.sentVia} to {po.sentTo}</>}{po.poFile && <><br /><b>PO copy sent:</b> <FileLink id={po.poFile} label="Open PDF" /></>}</p>
+        </div>
+        <p><b>Terms &amp; conditions:</b> {po.terms || <span className="mut">None</span>}</p>
+      </Card>
+
       <Card title="History">
         {history === null ? <Empty>Loading…</Empty> : history.length === 0 ? <Empty>No history yet.</Empty> : (
           <ul className="timeline">{history.map(h => <li key={h.id}><b>{fmtDate(h.time.slice(0, 10))}</b> · {h.by} – {h.text}</li>)}</ul>
         )}
       </Card>
+      </More>
     </>
   );
 }

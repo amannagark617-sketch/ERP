@@ -1,15 +1,16 @@
 import { Fragment, useState } from 'react';
 import { useAuth, useStore } from '../store';
-import { isDelayed, isOpenPO, isReceivable, itemName, pendingValue, receivedQty, totalPending, vendorOf } from '../domain';
-import { Badge, Card, Empty, Link, Older, PageHead, SearchBox, Stat, Table } from '../ui';
-import { fmtDate, inr, num, today } from '../utils';
+import { isDelayed, isReceivable, itemName, pendingValue, receivedQty, totalPending, vendorOf } from '../domain';
+import { Badge, Card, Empty, Link, Older, PageHead, SearchBox, Table, tap } from '../ui';
+import { fmtDate, inr, num } from '../utils';
+import { BillDetails } from './BillDetails';
 import ReceiptForm, { CorrectReceipt } from './ReceiptForm';
 
 /** Receiving desk: waiting POs as cards; open one and its items appear as a checklist right here. */
 export default function Receipts() {
   const s = useStore();
   const { can } = useAuth();
-  const [fix, setFix] = useState('');
+  const [fix, setFix] = useState(''), [bill, setBill] = useState('');
   const [q, setQ] = useState('');
   const [openId, setOpenId] = useState<string>();
   const [done, setDone] = useState('');
@@ -18,21 +19,16 @@ export default function Receipts() {
     .sort((a, b) => Number(isDelayed(s, b)) - Number(isDelayed(s, a)) || a.expectedDate.localeCompare(b.expectedDate));
   const all = s.pos.filter(p => isReceivable(s, p));
   const grns = s.receipts.filter(r => r.type !== 'Opening').sort((a, b) => b.receivedDate.localeCompare(a.receivedDate) || b.grnNo.localeCompare(a.grnNo));
-  const todayCount = grns.filter(r => r.type === 'Invoice' && r.receivedDate === today()).length;
+  const late = all.filter(p => isDelayed(s, p)).length;
 
   return (
     <>
-      <PageHead title="Receive goods" />
-      <div className="grid">
-        <Stat label="POs waiting for goods" value={all.length} tone={all.length ? 'amber' : 'green'} />
-        <Stat label="Delayed" value={all.filter(p => isDelayed(s, p)).length} tone={all.some(p => isDelayed(s, p)) ? 'red' : 'green'} />
-        <Stat label="Received today" value={todayCount} />
-      </div>
+      <PageHead title="Receive goods" sub={all.length ? `${all.length} waiting${late ? `, ${late} late` : ''}` : undefined} />
       {done && <div className="note">✓ {done} <a href="#" onClick={e => { e.preventDefault(); setDone(''); }}>dismiss</a></div>}
 
-      <div className="row" style={{ marginBottom: 12 }}>
+      {(all.length > 5 || q) && <div className="row" style={{ marginBottom: 12 }}>
         <SearchBox value={q} onChange={setQ} placeholder="Search PO or vendor" />
-      </div>
+      </div>}
 
       {waiting.length === 0 ? <Card><Empty>No POs are waiting for goods{q ? ' that match your search' : ''}.</Empty></Card> : waiting.map(p => {
         const isOpen = openId === p.id;
@@ -67,8 +63,9 @@ export default function Receipts() {
             <thead><tr><th>GRN</th><th>PO</th><th>Invoice</th><th>Received</th><th className="r">Items</th><th className="r">Total</th>{can('receipt.correct') && <th></th>}</tr></thead>
             <tbody>{grns.slice(0, 60).map(r => {
               const po = s.pos.find(p => p.id === r.poId);
-              return <Fragment key={r.id}><tr><td>{r.grnNo || '…'}{r.type === 'Cancelled' && <> <Badge>Cancelled</Badge></>}</td><td>{po ? <Link to={`/pos/${po.id}`}>{po.poNo}</Link> : '—'}</td><td>{r.invoiceNo} · {fmtDate(r.invoiceDate)}</td><td className="nw">{fmtDate(r.receivedDate)}</td><td className="r">{r.lines.filter(l => l.qty).length}</td><td className="r">{inr(r.grandTotal)}</td>
+              return <Fragment key={r.id}><tr {...tap(() => setBill(bill === r.id ? '' : r.id))}><td><button className="linkish" aria-expanded={bill === r.id} onClick={() => setBill(bill === r.id ? '' : r.id)}>{r.grnNo || '…'}</button>{r.type === 'Cancelled' && <> <Badge>Cancelled</Badge></>}</td><td>{po ? <Link to={`/pos/${po.id}`}>{po.poNo}</Link> : '—'}</td><td>{r.invoiceNo} · {fmtDate(r.invoiceDate)}</td><td className="nw">{fmtDate(r.receivedDate)}</td><td className="r">{r.lines.filter(l => l.qty).length}</td><td className="r">{inr(r.grandTotal)}</td>
                 {can('receipt.correct') && <td className="r">{r.type === 'Invoice' && (!r.accepted || can('master.manage')) && <button className="btn sm" onClick={() => setFix(fix === r.id ? '' : r.id)}>Correct</button>}</td>}</tr>
+                {bill === r.id && <tr className="detail"><td colSpan={7} className="wide"><BillDetails r={r} /></td></tr>}
                 {fix === r.id && <tr className="detail"><td colSpan={7} className="wide"><CorrectReceipt r={r} onClose={() => setFix('')} /></td></tr>}</Fragment>;
             })}</tbody>
           </table></Table>

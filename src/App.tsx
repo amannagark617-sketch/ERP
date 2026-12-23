@@ -1,4 +1,4 @@
-import { Component, ReactElement, ReactNode, Suspense, lazy, useEffect, useState } from 'react';
+import { Component, Fragment, ReactElement, ReactNode, Suspense, lazy, useEffect, useState } from 'react';
 import { goLogin, init, logout, reload, useSnap, useStore } from './store';
 import { api, getApiUrl, linkedUrl, saveApiUrl } from './api';
 import { SERVER_URL } from './serverUrl';
@@ -35,7 +35,7 @@ function Route({ path }: { path: string }) {
   }
   if (p[0] === 'receipts') return p[2] === 'new' ? <ReceiptForm poId={p[1]} /> : <Receipts />;
   if (p[0] === 'accounts') return <Accounts />;
-  if (p[0] === 'vendors') return <Vendors />;
+  if (p[0] === 'vendors') return <Vendors key={p[1]} id={p[1]} />;
   if (p[0] === 'items') return <ItemsPrices />;
   if (p[0] === 'stock') return <Stock key={p[1]} tab={p[1]} />;
   if (p[0] === 'admin') return <Admin />;
@@ -120,6 +120,7 @@ function Screen() {
     ['/', 'Dashboard'], ['/pos', 'Purchase Orders'], ['/receipts', 'Goods Receipt'], ['/stock', 'Stock'], ['/accounts', 'Accounts'], ['/vendors', 'Vendors'], ['/items', 'Items & Prices'], ['/admin', 'Users & Access'],
   ];
   const NAV = ALL_NAV.filter(([, label]) => user.screens.includes(label) && (label !== 'Users & Access' || user.permissions.includes('users.manage')));
+  const firstSetup = NAV.find(([to]) => ['/vendors', '/items', '/admin'].includes(to));
   const here = ALL_NAV.find(([to]) => (to === '/' ? path === '/' || path === '' : path === to || path.startsWith(to + '/')))?.[0];
   const allowed = NAV.some(([to]) => to === here);
   const link = ([to, label]: [string, string], short = false) => (
@@ -133,7 +134,7 @@ function Screen() {
     <>
       <aside className="side">
         {logo}
-        <nav className="menu" aria-label="Main menu">{NAV.map(n => link(n))}</nav>
+        <nav className="menu" aria-label="Main menu">{NAV.map(n => <Fragment key={n[0]}>{n === firstSetup && <span className="sep">Lists</span>}{link(n)}</Fragment>)}</nav>
         <div className="menu" style={{ flex: 'none' }}>
           {canInstall && <button onClick={install}><Download size={20} />Install app</button>}
           <button onClick={changePassword}><KeyRound size={20} />Change password</button>

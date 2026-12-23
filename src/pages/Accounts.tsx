@@ -1,16 +1,19 @@
 import { Fragment, ReactNode, useState } from 'react';
 import { actions, useAuth, useStore } from '../store';
 import { lineName, poOf, receiptBalance, vendorAccount, vendorOf } from '../domain';
-import { Badge, Card, DateInput, Empty, Field, FileLink, Link, Older, PayForm, SaveButton, Stat, ask, run, sure, Table } from '../ui';
-import { addDays, fmtDate, inr, inr0, round2, today } from '../utils';
+import { Badge, Card, DateInput, Empty, Field, FileLink, Link, Older, PayForm, SaveButton, Tabs, ask, run, sure, Table, go, tap } from '../ui';
+import { addDays, fmtDate, inr, round2, today } from '../utils';
 import { cfg } from '../config';
 import { Receipt } from '../types';
+import { BillDetails } from './BillDetails';
 
 export default function Accounts() {
   const s = useStore();
-  const { can: perm, role } = useAuth();
+  const { can: perm, role, sees } = useAuth();
   const [paying, setPaying] = useState<string>();
   const [advPay, setAdvPay] = useState<string>();
+  const [tab, setTab] = useState<'pay' | 'vendors' | 'done'>('pay');
+  const [bill, setBill] = useState('');
   const [shown, setShown] = useState(40);
   const canPay = perm('payment.make'), canAccept = perm('invoice.accept'), canAdv = perm('advance.pay'), canOpen = perm('opening.add');
 
@@ -33,22 +36,23 @@ export default function Accounts() {
 
   const table = (rows: Receipt[]): ReactNode => rows.length === 0 ? <Empty>Nothing pending.</Empty> : (
     <Table><table>
-      <thead><tr><th>Vendor</th><th>Reference</th><th>Due</th><th className="r">Payable</th><th className="r">Balance</th><th></th></tr></thead>
+      <thead><tr><th>Vendor</th><th>Reference</th><th>Due</th><th className="r">To pay</th><th></th></tr></thead>
       <tbody>{rows.map(r => {
         const v = vendorOf(s, r.vendorId);
         const po = poOf(s, r.poId);
         const overdue = r.dueDate < today();
         return (
           <Fragment key={r.id}>
-            <tr className={overdue ? 'hl' : ''}>
-              <td>{v?.name} {v?.msme && <Badge>MSME</Badge>}{v?.msme && <div className="mut" style={{ fontSize: 12 }}>{v.msmeType} · {v.udyamNo || 'Udyam no. missing'}</div>}</td>
+            <tr {...tap(() => setBill(bill === r.id ? '' : r.id))} className={'click' + (overdue ? ' hl' : '')}>
+              <td><button className="linkish" aria-expanded={bill === r.id} onClick={() => setBill(bill === r.id ? '' : r.id)}>{v?.name}</button> {v?.msme && <Badge>MSME</Badge>}{r.type === 'Opening' && <span className="brandtag">Old balance</span>}</td>
               <td>{po ? <Link to={`/pos/${po.id}`}>Invoice {r.invoiceNo} ({po.poNo})</Link> : r.invoiceNo}</td>
               <td className={overdue ? 'bad' : ''}>{fmtDate(r.dueDate)}{overdue && ' (overdue)'}</td>
-              <td className="r">{inr(r.payable)}</td><td className="r">{inr(receiptBalance(s, r))}</td>
+              <td className="r nw">{inr(receiptBalance(s, r))}{receiptBalance(s, r) < r.payable && <div className="mut small">of {inr(r.payable)}</div>}</td>
               <td className="r">{canPay && <button className="btn sm primary" onClick={() => setPaying(paying === r.id ? undefined : r.id)}>Pay</button>}</td>
             </tr>
+            {bill === r.id && <tr className="detail"><td colSpan={5} className="wide"><BillDetails r={r} /></td></tr>}
             {paying === r.id && (
-              <tr><td colSpan={6}>
+              <tr><td colSpan={5}>
                 <PayForm max={receiptBalance(s, r)} defaultAmount={receiptBalance(s, r)} folder={po?.poNo ?? 'Old balances'} onCancel={() => setPaying(undefined)}
                   onSubmit={async (a, d, shot) => { if (await run(() => actions.payInvoice(r.id, a, d, shot))) setPaying(undefined); }} />
               </td></tr>
@@ -63,35 +67,11 @@ export default function Accounts() {
     <>
       <div className="page-h"><h2>Accounts</h2></div>
       {!canPay && !canAccept && <div className="note">You are viewing as {role}. Payments and acceptances are done by Accounts.</div>}
-      <div className="grid" style={{ marginBottom: 16 }}>
-        <Stat label="Advance requests" value={advReq.length} tone={advReq.length ? 'amber' : ''} />
-        <Stat label="Invoices to accept" value={toAccept.length} tone={toAccept.length ? 'amber' : ''} />
-        <Stat label="MSME payable" value={inr0(sum(msme))} tone={msme.length ? 'red' : ''} sub="45-day rule applies" />
-        <Stat label="Other payable" value={inr0(sum(others))} />
-        <Stat label="Old pending balances" value={inr0(sum(old))} />
-      </div>
+      <div className="toolbar"><Tabs value={tab} onChange={setTab} tabs={[{ id: 'pay', label: 'To pay', count: advReq.length + toAccept.length }, { id: 'vendors', label: 'By vendor' }, { id: 'done', label: 'Paid' }]} /></div>
 
-      <Card title="Vendor-wise: paid and pending">
-        {(() => {
-          const rows = s.vendors.map(v => ({ v, a: vendorAccount(s, v.id) })).filter(({ a }) => a.billed || a.paid || a.pendingDelivery)
-            .sort((x, y) => y.a.toPay - x.a.toPay || y.a.pendingDelivery - x.a.pendingDelivery);
-          if (!rows.length) return <Empty>No vendor activity yet.</Empty>;
-          const tot = rows.reduce((t0, { a }) => ({ billed: t0.billed + a.billed, paid: t0.paid + a.paid, toPay: t0.toPay + a.toPay, adv: t0.adv + a.advanceHeld, pend: t0.pend + a.pendingDelivery }), { billed: 0, paid: 0, toPay: 0, adv: 0, pend: 0 });
-          return (
-            <Table><table>
-              <thead><tr><th>Vendor</th><th className="r">Billed</th><th className="r">Paid</th><th className="r">To pay</th><th className="r">Advance held</th><th className="r">Goods to come</th><th>Status</th></tr></thead>
-              <tbody>{rows.map(({ v, a }) => (
-                <tr key={v.id}><td>{v.name}</td><td className="r">{inr(a.billed)}</td><td className="r">{inr(a.paid)}</td><td className={'r' + (a.toPay ? ' bad' : '')}>{inr(a.toPay)}</td><td className="r">{a.advanceHeld ? inr(a.advanceHeld) : ''}</td><td className="r">{a.pendingDelivery ? inr(a.pendingDelivery) : ''}</td>
-                  <td>{a.toPay === 0 ? <span className="ok">{a.billed ? 'Paid up' : a.paid ? 'Advance paid' : '—'}</span> : a.paid > 0 ? <span className="bad">Part paid</span> : <span className="bad">Unpaid</span>}</td></tr>
-              ))}
-              <tr className="tot"><td>Total</td><td className="r">{inr(tot.billed)}</td><td className="r">{inr(tot.paid)}</td><td className="r">{inr(tot.toPay)}</td><td className="r">{inr(tot.adv)}</td><td className="r">{inr(tot.pend)}</td><td></td></tr></tbody>
-            </table></Table>
-          );
-        })()}
-      </Card>
-
-      <Card title="Advance payment requests">
-        {advReq.length === 0 ? <Empty>No advance requests.</Empty> : (
+      {tab === 'pay' && <>
+        {advReq.length > 0 && <Card title="Advance payment requests">
+        {(
           <Table><table>
             <thead><tr><th>PO</th><th>Vendor</th><th className="r">Advance</th><th></th></tr></thead>
             <tbody>{advReq.map(p => (
@@ -103,10 +83,9 @@ export default function Accounts() {
             ))}</tbody>
           </table></Table>
         )}
-      </Card>
-
-      <Card title="Invoices to accept">
-        {toAccept.length === 0 ? <Empty>No invoices waiting.</Empty> : (
+      </Card>}
+        {toAccept.length > 0 && <Card title="Invoices to accept">
+        {(
           <Table><table>
             <thead><tr><th>Invoice</th><th>PO</th><th>Vendor</th><th>Items</th><th className="r">Grand total</th><th className="r">Advance adj.</th><th className="r">Payable</th><th></th></tr></thead>
             <tbody>{toAccept.map(r => {
@@ -118,16 +97,31 @@ export default function Accounts() {
             })}</tbody>
           </table></Table>
         )}
-      </Card>
-
-      <Card title={`MSME vendors – pay first (${inr(sum(msme))})`}>{table(msme)}</Card>
-      <Card title={`Other vendors (${inr(sum(others))})`}>{table(others)}</Card>
-      <Card title={`Old pending balances (${inr(sum(old))})`}>
-        {table(old)}
-        {canOpen && <OpeningForm />}
-      </Card>
-
-      <Card title="Payments made">
+      </Card>}
+        <Card title={`Bills to pay · ${inr(sum(open))}`} actions={msme.length > 0 && <span className="mut">MSME first: {inr(sum(msme))}</span>}>
+          {table([...msme, ...others, ...old])}
+          {canOpen && <OpeningForm />}
+        </Card>
+      </>}
+      {tab === 'vendors' && <Card title="Paid and pending">
+        {(() => {
+          const rows = s.vendors.map(v => ({ v, a: vendorAccount(s, v.id) })).filter(({ a }) => a.billed || a.paid || a.pendingDelivery)
+            .sort((x, y) => y.a.toPay - x.a.toPay || y.a.pendingDelivery - x.a.pendingDelivery);
+          if (!rows.length) return <Empty>No vendor activity yet.</Empty>;
+          const tot = rows.reduce((t0, { a }) => ({ billed: t0.billed + a.billed, paid: t0.paid + a.paid, toPay: t0.toPay + a.toPay, adv: t0.adv + a.advanceHeld, pend: t0.pend + a.pendingDelivery }), { billed: 0, paid: 0, toPay: 0, adv: 0, pend: 0 });
+          return (
+            <Table><table>
+              <thead><tr><th>Vendor</th><th className="r">Billed</th><th className="r">Paid</th><th className="r">To pay</th><th className="r">Advance held</th><th className="r">Goods to come</th><th>Status</th></tr></thead>
+              <tbody>{rows.map(({ v, a }) => (
+                <tr key={v.id} {...tap(() => sees('Vendors') && go('/vendors/' + v.id))}><td>{sees('Vendors') ? <Link to={'/vendors/' + v.id}>{v.name}</Link> : v.name}</td><td className="r">{inr(a.billed)}</td><td className="r">{inr(a.paid)}</td><td className={'r' + (a.toPay ? ' bad' : '')}>{inr(a.toPay)}</td><td className="r">{a.advanceHeld ? inr(a.advanceHeld) : ''}</td><td className="r">{a.pendingDelivery ? inr(a.pendingDelivery) : ''}</td>
+                  <td>{a.toPay === 0 ? <span className="ok">{a.billed ? 'Paid up' : a.paid ? 'Advance paid' : '—'}</span> : a.paid > 0 ? <span className="bad">Part paid</span> : <span className="bad">Unpaid</span>}</td></tr>
+              ))}
+              <tr className="tot"><td>Total</td><td className="r">{inr(tot.billed)}</td><td className="r">{inr(tot.paid)}</td><td className="r">{inr(tot.toPay)}</td><td className="r">{inr(tot.adv)}</td><td className="r">{inr(tot.pend)}</td><td></td></tr></tbody>
+            </table></Table>
+          );
+        })()}
+      </Card>}
+      {tab === 'done' && <Card title="Payments made">
         {s.payments.length === 0 ? <Empty>No payments yet.</Empty> : (
           <Table><table>
             <thead><tr><th>Date</th><th>Type</th><th>Vendor</th><th>Reference</th><th className="r">Amount</th><th>Screenshot</th></tr></thead>
@@ -141,7 +135,7 @@ export default function Accounts() {
         )}
         {s.payments.length > shown && <button className="btn" onClick={() => setShown(shown + 100)}>Show more ({s.payments.length - shown} left)</button>}
         <Older />
-      </Card>
+      </Card>}
     </>
   );
 }

@@ -102,7 +102,7 @@ Never run that function once real data is in.
 
 ### Step 8 – First use
 1. Log in as `admin` → **Items & Prices** → **+ New item**; **Vendors** → **+ New vendor** (MSME, Udyam, GSTIN, bank, and its price list).
-2. Stock already in the factory? **Items & Prices → Import from Excel** (names, units, levels, opening quantity and price in one go), or Stock → Count. Bills from before the app? **Accounts → Add an old pending balance**.
+2. Stock already in the factory? **Items & Prices → Import from Excel** (names, units, levels, opening quantity and price in one go), or Stock → More → Count stock. Bills from before the app? **Accounts → Add an old pending balance**.
 3. Log in as Purchase → **New PO**. The flow is live.
 
 ### When something goes wrong in daily work
@@ -214,7 +214,7 @@ Every item has **one** stock unit: the one you pay for (metre, sheet, drum). **P
 | Glue, screws | drum, pkt | `1 drum = 25 kg` | drums | *In kg*: 5 kg = 0.2 drum |
 
 - To order rounds up to whole rolls or boxes. The PO shows both (`75 mtr`, 3 roll x 25).
-- *Cut size* counts the area of the pieces. Issue scrap separately to **Cutting waste**. A usable piece that comes back: Stock → Count → *Returned from production*.
+- *Cut size* counts the area of the pieces. Issue scrap separately to **Cutting waste**. A usable piece that comes back: Stock → More → Count stock → *Returned from production*.
 - More metres arrived than ordered? Tick *PO and invoice do not match* on the receipt.
 
 ## Stock levels

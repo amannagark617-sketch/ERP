@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Boxes, ClipboardList, PackageCheck, Wallet } from 'lucide-react';
 import { useAuth, useSnap, useStore } from '../store';
 import { displayStatus, isDelayed, isOpenPO, isReceivable, outstanding, poValue, receiptBalance, toOrder, vendorOf } from '../domain';
-import { Badge, Card, Empty, Link, PageHead, QuickApprove, Stat, Table } from '../ui';
+import { Badge, Card, Empty, Link, PageHead, More, QuickApprove, Stat, Table } from '../ui';
 import { fmtDate, inr, inr0, today } from '../utils';
 import type { PurchaseOrder } from '../types';
 import { ManagerInsights, PayablesAgeing, PoPipeline, QuickActions, StockWatch } from './Insights';
@@ -43,6 +43,14 @@ export default function Dashboard() {
       <PageHead title={`Hello, ${user?.name.split(' ')[0] ?? ''}`} sub={inbox.length ? `${inbox.length} thing${inbox.length === 1 ? '' : 's'} waiting for you` : 'Nothing is waiting for you'} />
       {snap.issues.length > 0 && <Card title={`Check the Google Sheet (${snap.issues.length})`}><ul className="plain">{snap.issues.slice(0, 8).map(x => <li key={x}>{x}</li>)}</ul></Card>}
       <QuickActions />
+      {inbox.length > 0 && <Card title="To do">
+        <ul className="todo">{inbox.slice(0, more ? 200 : 6).map((i, k) => (
+          <li key={k}><span className={'ic' + (/delayed|not approved/.test(i.text) ? ' red' : /to order|Approve/.test(i.text) ? ' amber' : '')}>{i.to.startsWith('/stock') ? <Boxes size={19} /> : i.to === '/accounts' ? <Wallet size={19} /> : i.to.startsWith('/receipts') ? <PackageCheck size={19} /> : <ClipboardList size={19} />}</span>
+            <div className="tx"><Link to={i.to}>{i.text}</Link><small>{i.sub}</small></div>{i.po && <div className="row"><QuickApprove po={i.po} /></div>}</li>
+        ))}</ul>
+        {inbox.length > 6 && <button className="btn sm" onClick={() => setMore(!more)}>{more ? 'Show less' : `Show all ${inbox.length}`}</button>}
+      </Card>}
+      <More title="Numbers and recent orders">
       {/* Each role gets only the numbers it works with */}
       <div className="grid">
         {(can('po.save') || can('receipt.create') || can('po.approve')) && <Stat to="/pos" label="Open POs" value={s.pos.filter(p => isOpenPO(s, p)).length} />}
@@ -52,13 +60,6 @@ export default function Dashboard() {
         {can('invoice.accept') && <Stat to="/accounts" label="Invoices to accept" value={toAccept} tone={toAccept ? 'amber' : 'green'} />}
         {sees('Accounts') && <Stat to="/accounts" label="Payables outstanding" value={inr0(payables)} />}
       </div>
-      {inbox.length > 0 && <Card title="To do">
-        <ul className="todo">{inbox.slice(0, more ? 200 : 6).map((i, k) => (
-          <li key={k}><span className={'ic' + (/delayed|not approved/.test(i.text) ? ' red' : /to order|Approve/.test(i.text) ? ' amber' : '')}>{i.to.startsWith('/stock') ? <Boxes size={19} /> : i.to === '/accounts' ? <Wallet size={19} /> : i.to.startsWith('/receipts') ? <PackageCheck size={19} /> : <ClipboardList size={19} />}</span>
-            <div className="tx"><Link to={i.to}>{i.text}</Link><small>{i.sub}</small></div>{i.po && <div className="row"><QuickApprove po={i.po} /></div>}</li>
-        ))}</ul>
-        {inbox.length > 6 && <button className="btn sm" onClick={() => setMore(!more)}>{more ? 'Show less' : `Show all ${inbox.length}`}</button>}
-      </Card>}
       {can('po.approve') && <ManagerInsights />}
       <div className="grid2">
         {(can('po.save') || can('po.approve')) && sees('Purchase Orders') && <PoPipeline />}
@@ -80,6 +81,7 @@ export default function Dashboard() {
           </table></Table>
         )}
       </Card>
+      </More>
     </>
   );
 }

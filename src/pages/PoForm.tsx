@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { actions, useAuth, useStore } from '../store';
 import { approvalRoute, expectedIn, itemOf, offersFor, orderNow, poValue, vendorOf } from '../domain';
-import { Card, DateInput, Field, PageHead, SearchBox, go, run, Table } from '../ui';
+import { Card, DateInput, Field, More, PageHead, SearchBox, go, run, Table } from '../ui';
 import { inr, uid } from '../utils';
 import { PoLine } from '../types';
 import { QtyHelp } from '../QtyHelp';
@@ -56,31 +56,30 @@ export default function PoForm({ id, vendor: startVendor }: { id?: string; vendo
           </Field>
           <Field label="Expected delivery date"><DateInput value={due} onChange={setExpected} /></Field>
         </div>
-        {vendor && <p className="mut">Contact: {vendor.contact} · {vendor.email} · WhatsApp {vendor.whatsapp} · Terms {vendor.paymentTermsDays} days{vendor.msme ? ` · MSME ${vendor.msmeType} (${vendor.udyamNo || 'Udyam no. missing'})` : ''}</p>}
+        {vendor && <p className="mut">Payment in {vendor.paymentTermsDays} days{vendor.msme ? ' · MSME' : ''}</p>}
       </Card>
       <Card title="Items" actions={vendor && vendor.items.length > 8 ? <SearchBox value={q} onChange={setQ} placeholder="Search items" /> : undefined}>
         {!vendor ? <p className="empty">Select a vendor to see its items and prices.</p> : (
           <Table><table>
-            <thead><tr><th>Item</th><th>Brand</th><th className="r">Price</th><th>Cheaper at</th><th className="r">Quantity</th><th className="r">Amount</th></tr></thead>
+            <thead><tr><th>Item</th><th className="r">Price</th><th className="r">Quantity</th><th className="r">Amount</th></tr></thead>
             <tbody>{vendor.items.filter(vi => itemOf(s, vi.itemId)?.active !== false && (!q || (itemOf(s, vi.itemId)?.name ?? '').toLowerCase().includes(q.toLowerCase()) || qty[stockKey(vi.itemId, vi.brand)] > 0)).map(vi => {
               const cheaper = offersFor(s, vi.itemId).find(o => o.vendor.id !== vendor.id && sameBrand(o.brand, vi.brand) && o.price < vi.price);
               const k = stockKey(vi.itemId, vi.brand);
               return (
               <tr key={k}>
-                <td>{itemOf(s, vi.itemId)?.name} <span className="mut">/{itemOf(s, vi.itemId)?.unit}</span></td>
-                <td>{vi.brand || <span className="mut">—</span>}</td>
-                <td className="r">{inr(vi.price)}</td>
-                <td className="mut">{cheaper ? <span className="bad">{cheaper.vendor.name} {inr(cheaper.price)}</span> : ''}</td>
+                <td>{itemOf(s, vi.itemId)?.name} <span className="mut">/{itemOf(s, vi.itemId)?.unit}</span>{vi.brand && <span className="brandtag">{vi.brand}</span>}</td>
+                <td className="r">{inr(vi.price)}{cheaper && <div className="bad small">{inr(cheaper.price)} at {cheaper.vendor.name}</div>}</td>
                 <td className="r"><input className="n" type="number" min={0} step="any" inputMode="decimal" aria-label={`Quantity ${itemOf(s, vi.itemId)?.name}`} value={qty[k] ?? ''} onChange={e => setQty({ ...qty, [k]: +e.target.value })} /> <QtyHelp item={itemOf(s, vi.itemId)} onQty={q => setQty({ ...qty, [k]: q })} />{qty[k] > 0 && <div className="mut small">{otherUnit(parsePack(itemOf(s, vi.itemId)?.pack, itemOf(s, vi.itemId)?.unit ?? ''), qty[k])}</div>}</td>
                 <td className="r">{inr((qty[k] || 0) * vi.price)}</td>
               </tr>
             );})}
-            <tr className="tot"><td colSpan={5} className="r">PO value (before tax)</td><td className="r">{inr(total)}</td></tr></tbody>
+            <tr className="tot"><td colSpan={3} className="r">PO value (before tax)</td><td className="r">{inr(total)}</td></tr></tbody>
           </table></Table>
         )}
         {total > 0 && <p className="mut">Goes to: {approvalRoute({ lines }).join(' → ') || 'no approval needed'}</p>}
       </Card>
-      <Card title="Terms & advance">
+      <More title="Advance and terms (optional)" open={!!existing && (existing.advanceRequired || !!existing.terms)}>
+      <Card>
         <Field label="Terms and conditions"><textarea value={terms} onChange={e => setTerms(e.target.value)} /></Field>
         <div className="form2">
           <Field label="Advance payment required?">
@@ -89,6 +88,7 @@ export default function PoForm({ id, vendor: startVendor }: { id?: string; vendo
           {adv && <Field label="Advance amount (Rs)"><input type="number" min={0} value={advAmt} onChange={e => setAdvAmt(+e.target.value)} /></Field>}
         </div>
       </Card>
+      </More>
       <div className="savebar">
         <span>{lines.length} item{lines.length === 1 ? '' : 's'} · <b>{inr(total)}</b></span>
         <button className="btn primary end" disabled={busy || !lines.length} onClick={() => save(true)}>{busy ? 'Saving…' : 'Submit for approval'}</button>

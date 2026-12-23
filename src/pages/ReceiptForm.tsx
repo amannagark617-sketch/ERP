@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { actions, uploadFile, useAuth, useStore } from '../store';
-import { advanceAvailable, computeReceipt, itemName, itemOf, itemTax, lineName, maxReceive, pendingQty, receivedQty, sameLine, stockOnHand, vendorOf } from '../domain';
+import { advanceAvailable, computeReceipt, itemName, itemOf, itemTax, lineName, maxReceive, pendingQty, sameLine, vendorOf } from '../domain';
 import { Receipt } from '../types';
 import { Card, DateInput, Field, FileInput, Link, go, run, SaveButton, Table, toast } from '../ui';
 import { QtyHelp, scanStep } from '../QtyHelp';
@@ -115,21 +115,17 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
 
       <Table><table className="recv">
         <thead><tr>
-          <th></th><th>Item</th><th className="r">Ordered</th><th className="r">Already in</th><th className="r">Pending</th><th>Received now</th>
-          <th className="r">Short</th><th className="r">In stock → after</th><th>Tax</th><th className="r">Amount</th>
+          <th></th><th>Item</th><th className="r">To come</th><th>Received now</th><th className="r">Short</th><th className="r">Amount</th>
         </tr></thead>
         <tbody>{rows.map((r, i) => {
           const pend = pendingNow(r);
           const done = pend === 0;
-          const have = stockOnHand(s, r.itemId, r.brand);
           return (
             <tr key={r.itemId + '|' + r.brand} className={done ? 'sub' : r.selected ? 'picked' : ''}>
               <td><input type="checkbox" className="big" checked={r.selected} disabled={done}
                 onChange={e => (e.target.checked ? setQty(i, pend) : setQty(i, 0))} aria-label={`Received ${lineName(s, r)}`} /></td>
-              <td><b>{itemName(s, r.itemId)}</b>{r.brand && <span className="brandtag">{r.brand}</span>}<div className="mut" style={{ fontSize: 12 }}>@ {inr(price(r))}</div></td>
-              <td className="r nw"><span>{num(po.lines.find(l => sameLine(l, r))!.qty)} <span className="mut small">{itemOf(s, r.itemId)?.unit}</span></span></td>
-              <td className="r">{num(receivedQty(s, po.id, r.itemId, r.brand))}</td>
-              <td className="r"><b>{num(pend)}</b></td>
+              <td><b>{itemName(s, r.itemId)}</b>{r.brand && <span className="brandtag">{r.brand}</span>}<div className="mut" style={{ fontSize: 12 }}>{inr(price(r))} · {r.tax}% tax</div></td>
+              <td className="r nw"><span><b>{num(pend)}</b> {itemOf(s, r.itemId)?.unit}<span className="mut small blk">of {num(po.lines.find(l => sameLine(l, r))!.qty)}</span></span></td>
               <td>{done ? <span className="ok">complete</span> : (
                 <span className="stepper">
                   <button type="button" onClick={() => setQty(i, r.qty - 1)} aria-label="less">−</button>
@@ -139,9 +135,7 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
                   <QtyHelp item={s.items.find(x => x.id === r.itemId)} onQty={q => setQty(i, q)} />
                 </span>
               )}</td>
-              <td className="r">{done ? '—' : after(r) > 0 ? <span className="bad"><b>{num(after(r))}</b><div style={{ fontSize: 12 }}>{inr(after(r) * price(r))}</div></span> : r.qty > pend ? <span className="warnc">{num(q6(r.qty - pend))} extra</span> : <span className="ok">0</span>}</td>
-              <td className="r mut">{num(have)} → <b style={{ color: 'var(--ink)' }}>{num(have + (r.selected ? r.qty : 0))}</b></td>
-              <td className="mut">{r.tax}%</td>
+              <td className="r">{done ? '—' : after(r) > 0 ? <span className="bad"><b>{num(after(r))}</b></span> : r.qty > pend ? <span className="warnc">{num(q6(r.qty - pend))} extra</span> : <span className="ok">0</span>}</td>
               <td className="r">{r.selected ? inr(r.qty * price(r)) : '—'}</td>
             </tr>
           );

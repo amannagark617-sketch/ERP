@@ -1,10 +1,10 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { actions, useAuth, useStore } from '../store';
-import { itemName, knownBrands, vendorAccount } from '../domain';
+import { displayStatus, itemName, knownBrands, poValue, vendorAccount } from '../domain';
 import { normBrand, sameBrand } from '../shared/keys';
-import { Badge, Card, Empty, Field, ItemPicker, PageHead, SearchBox, Stat, Table, run, sure, toast } from '../ui';
+import { Badge, Card, Empty, Field, ItemPicker, Link, PageHead, SearchBox, Table, go, run, sure, tap, toast } from '../ui';
 import { Plus } from 'lucide-react';
-import { inr, inr0 } from '../utils';
+import { fmtDate, inr } from '../utils';
 import { Vendor } from '../types';
 
 type Draft = Omit<Vendor, 'id'> & { id?: string };
@@ -13,16 +13,17 @@ const blank: Draft = {
   paymentTermsDays: 30, bankName: '', accountNo: '', ifsc: '', active: true, items: [],
 };
 
-export default function Vendors() {
+export default function Vendors({ id }: { id?: string }) {
   const s = useStore();
   const { can, sees } = useAuth();
+  const money = sees('Accounts');
   const ho = can('master.manage');
   const showBank = can('payment.make') || can('master.manage'); // bank details are for Accounts and Admin only
   const [editing, setEditing] = useState<Draft | null>(null);
   const [q, setQ] = useState('');
-  const [open, setOpen] = useState('');
+  const [open, setOpen] = useState(id ?? '');
   const [showInactive, setShowInactive] = useState(false);
-  const list = s.vendors.filter(v => (showInactive || v.active) && (!q || `${v.name} ${v.udyamNo} ${v.gstin} ${v.city}`.toLowerCase().includes(q.toLowerCase())));
+  const list = s.vendors.filter(v => (showInactive || v.active || v.id === id) && (!q || `${v.name} ${v.udyamNo} ${v.gstin} ${v.city}`.toLowerCase().includes(q.toLowerCase())));
 
   return (
     <>
@@ -34,40 +35,55 @@ export default function Vendors() {
         <SearchBox value={q} onChange={setQ} placeholder="Search name, GSTIN or city" />
         <label className="check"><input type="checkbox" checked={showInactive} onChange={e => setShowInactive(e.target.checked)} /> show inactive</label>
       </div>
-      {list.map(v => (
-        <Card key={v.id} title={<>{v.name} {v.msme && <Badge>MSME</Badge>} {!v.active && <Badge>Off</Badge>}</>} actions={<span className="row"><button className="btn sm" aria-expanded={open === v.id} onClick={() => setOpen(open === v.id ? '' : v.id)}>{open === v.id ? 'Hide prices' : `Prices (${v.items.length})`}</button>{ho && <button className="btn sm" onClick={() => { setEditing(structuredClone(v)); window.scrollTo(0, 0); }}>Edit</button>}</span>}>
-          <div className="form2">
-            <p className="mut" style={{ margin: '0 0 8px' }}>{v.contact} · {v.email} · WhatsApp {v.whatsapp}<br />{[v.address, v.city, v.state].filter(Boolean).join(', ')}</p>
-            <p className="mut" style={{ margin: '0 0 8px' }}>
-              {v.msme ? <>Udyam <b>{v.udyamNo || 'missing'}</b> ({v.msmeType || 'type not set'})<br /></> : null}
-              GSTIN {v.gstin || '—'} · PAN {v.pan || '—'} · Terms {v.paymentTermsDays} days
-              {showBank && <><br />Bank {v.bankName || '—'} · A/c {v.accountNo || '—'} · IFSC {v.ifsc || '—'}</>}
-            </p>
-          </div>
-          {sees('Accounts') && <VendorMoney id={v.id} />}
-          {open !== v.id ? null : v.items.length === 0 ? <Empty>No items on this vendor's price list.</Empty> : (
-            <Table><table style={{ maxWidth: 560 }}><thead><tr><th>Item</th><th>Brand</th><th className="r">Agreed price</th></tr></thead>
-              <tbody>{v.items.map(i => <tr key={i.itemId + '|' + i.brand}><td>{itemName(s, i.itemId)}</td><td>{i.brand || <span className="mut">—</span>}</td><td className="r">{inr(i.price)}</td></tr>)}</tbody></table></Table>
-          )}
-        </Card>
-      ))}
+      {list.length > 0 && <Card><Table><table>
+        <thead><tr><th>Vendor</th><th>City</th><th className="r">Items sold</th>{money && <th className="r">To pay</th>}</tr></thead>
+        <tbody>{list.map(v => {
+          const due = money ? vendorAccount(s, v.id).toPay : 0, flip = () => setOpen(open === v.id ? '' : v.id);
+          return (
+            <Fragment key={v.id}>
+              <tr {...tap(flip)}><td><button className="linkish" aria-expanded={open === v.id} onClick={flip}>{v.name}</button> {v.msme && <Badge>MSME</Badge>} {!v.active && <Badge>Off</Badge>}</td>
+                <td>{v.city}</td><td className="r">{v.items.length}</td>{money && <td className={'r' + (due ? ' bad' : '')}>{due ? inr(due) : '—'}</td>}</tr>
+              {open === v.id && <tr className="detail"><td colSpan={money ? 4 : 3} className="wide">
+                <VendorDetails v={v} bank={showBank} onEdit={ho ? () => { setEditing(structuredClone(v)); window.scrollTo(0, 0); } : undefined} />
+              </td></tr>}
+            </Fragment>
+          );
+        })}</tbody>
+      </table></Table></Card>}
       {list.length === 0 && <Empty>No vendors found.</Empty>}
     </>
   );
 }
 
-/** Paid / pending summary for one vendor. */
-function VendorMoney({ id }: { id: string }) {
+/** Everything about one vendor: contact, papers, money, price list, orders. */
+function VendorDetails({ v, bank, onEdit }: { v: Vendor; bank: boolean; onEdit?: () => void }) {
   const s = useStore();
-  const a = vendorAccount(s, id);
-  if (!a.billed && !a.paid && !a.pendingDelivery) return null;
+  const { sees } = useAuth();
+  const a = vendorAccount(s, v.id);
+  const pos = s.pos.filter(p => p.vendorId === v.id).sort((x, y) => y.date.localeCompare(x.date));
+  const [n, setN] = useState(8);
+  const kv = (label: string, value: string) => <div><small>{label}</small><b>{value || '—'}</b></div>;
   return (
-    <div className="grid" style={{ marginBottom: 10 }}>
-      <Stat label="Billed (invoices)" value={inr0(a.billed)} />
-      <Stat label="Paid" value={inr0(a.paid)} tone="green" />
-      <Stat label="Pending to pay" value={inr0(a.toPay)} tone={a.toPay ? 'amber' : 'green'} sub={a.advanceHeld ? `advance ${inr(a.advanceHeld)} not yet adjusted` : undefined} />
-      <Stat label="Goods pending from vendor" value={inr0(a.pendingDelivery)} tone={a.pendingDelivery ? 'amber' : ''} sub="open POs, before tax" />
-    </div>
+    <>
+      <div className="kv">
+        {kv('Contact', v.contact)}{kv('WhatsApp', v.whatsapp)}{kv('Email', v.email)}{kv('Address', [v.address, v.city, v.state].filter(Boolean).join(', '))}
+        {kv('GSTIN', v.gstin)}{kv('PAN', v.pan)}{v.msme && kv('MSME', `${v.msmeType} ${v.udyamNo || '(Udyam no. missing)'}`)}{kv('Payment terms', `${v.paymentTermsDays} days`)}
+        {bank && kv('Bank', [v.bankName, v.accountNo, v.ifsc].filter(Boolean).join(' · '))}
+        {sees('Accounts') && <>{kv('Billed', inr(a.billed))}{kv('Paid', inr(a.paid))}{kv('To pay', inr(a.toPay))}{a.advanceHeld > 0 && kv('Advance not used yet', inr(a.advanceHeld))}{a.pendingDelivery > 0 && kv('Goods to come', inr(a.pendingDelivery))}</>}
+        {onEdit && <button className="btn sm" onClick={onEdit}>Edit vendor</button>}
+      </div>
+      <div className="grid2">
+        <div><h3>Price list</h3>
+          {v.items.length === 0 ? <Empty>No items yet.</Empty> : <Table><table><thead><tr><th>Item</th><th className="r">Price</th></tr></thead>
+            <tbody>{v.items.map(i => <tr key={i.itemId + '|' + i.brand}><td>{itemName(s, i.itemId)}{i.brand && <span className="brandtag">{i.brand}</span>}</td><td className="r">{inr(i.price)}</td></tr>)}</tbody></table></Table>}
+        </div>
+        {sees('Purchase Orders') && <div><h3>Orders</h3>
+          {pos.length === 0 ? <Empty>No orders yet.</Empty> : <Table><table><thead><tr><th>PO</th><th className="r">Value</th><th>Status</th></tr></thead>
+            <tbody>{pos.slice(0, n).map(p => <tr key={p.id} {...tap(() => go('/pos/' + p.id))}><td className="nw"><Link to={'/pos/' + p.id}>{p.poNo || 'New'}</Link><div className="mut small">{fmtDate(p.date)}</div></td><td className="r">{inr(poValue(p))}</td><td><Badge>{displayStatus(s, p)}</Badge></td></tr>)}</tbody></table></Table>}
+          {pos.length > n && <button className="btn sm" onClick={() => setN(n + 50)}>Older</button>}
+        </div>}
+      </div>
+    </>
   );
 }
 

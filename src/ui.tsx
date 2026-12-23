@@ -100,6 +100,14 @@ export function Stat({ label, value, tone, sub, to, onClick, on }: { label: stri
   return to ? <a className={cls} href={'#' + to}>{body}</a> : onClick ? <button type="button" className={cls} aria-pressed={!!on} onClick={onClick}>{body}</button> : <div className={cls}>{body}</div>;
 }
 
+/** Tap anywhere on a row; its own links and buttons keep working. */
+export const tap = (fn: () => void) => ({ className: 'click', onClick: (e: { target: EventTarget }) => { if (!(e.target as Element).closest('a,button,input,select,label')) fn(); } });
+
+/** Things needed only sometimes: one line until it is tapped. */
+export const More = ({ title, open, children }: { title: ReactNode; open?: boolean; children: ReactNode }) => (
+  <details className="more" open={open}><summary>{title}</summary><div>{children}</div></details>
+);
+
 /** Page title with a line of explanation and the page's main buttons. */
 export const PageHead = ({ title, sub, children }: { title: ReactNode; sub?: ReactNode; children?: ReactNode }) => (
   <div className="page-h"><div><h2>{title}</h2>{sub && <p>{sub}</p>}</div>{children && <div className="row">{children}</div>}</div>
