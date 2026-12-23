@@ -1,3 +1,4 @@
+import { barcodeClash } from './scan';
 import { useSyncExternalStore } from 'react';
 import { AppState, HistoryEntry, Item, PoLine, PurchaseOrder, ReceiptLine, RoleInfo, User, Vendor } from './types';
 import { Flat, diff, emptyFlat, flatten, nest } from './model';
@@ -334,6 +335,19 @@ export const actions = {
     if (qty > have) throw new Error(`Only ${have} ${item.unit} of ${lineName(s, { itemId, brand })} in stock`);
     s.stock.push({ id: uid(), date, itemId, brand: normBrand(brand), type: 'OUT', qty, toDept: toDept.trim(), note: note.trim() });
   }),
+  /** Several scanned items to one department, saved together (all or nothing). */
+  issueMany: (lines: { itemId: string; brand: string; qty: number }[], toDept: string, date: string) => mutate('stock.issue', `Issued ${lines.length} scanned item(s) to ${toDept.trim()}`, s => {
+    if (!lines.length) throw new Error('Scan at least one item');
+    if (!toDept.trim()) throw new Error('Enter who the stock is issued to (department / purpose)');
+    for (const l of lines) {
+      const item = itemOf(s, l.itemId);
+      if (!item) throw new Error('Unknown item');
+      if (!(l.qty > 0)) throw new Error('Enter the quantity');
+      const have = stockOnHand(s, l.itemId, l.brand);
+      if (l.qty > have) throw new Error(`Only ${have} ${item.unit} of ${lineName(s, l)} in stock`);
+      s.stock.push({ id: uid(), date, itemId: l.itemId, brand: normBrand(l.brand), type: 'OUT', qty: l.qty, toDept: toDept.trim(), note: 'Scanned' });
+    }
+  }),
   adjustStock: (itemId: string, brand: string, qty: number, note: string, date: string) => mutate('stock.adjust', `Stock adjusted by ${qty}`, s => {
     if (!itemOf(s, itemId)) throw new Error('Select an item');
     if (!qty) throw new Error('Enter the quantity (use a minus sign to reduce stock)');
@@ -357,8 +371,10 @@ export const actions = {
   saveItem: (it: Partial<Item> & { name: string }) => mutate('master.manage', '', s => {
     if (!it.name.trim()) throw new Error('Enter the item name');
     if (s.items.some(x => x.id !== it.id && x.name.trim().toLowerCase() === it.name.trim().toLowerCase())) throw new Error('An item with this name already exists');
+    const clash = barcodeClash(s, it.id, it.barcode);
+    if (clash) throw new Error(`Barcode ${clash.code} is already used for ${clash.name}`);
     if (it.id) Object.assign(s.items.find(x => x.id === it.id)!, it);
-    else s.items.push({ id: uid(), name: it.name.trim(), unit: it.unit || 'pcs', category: it.category || '', minStock: it.minStock || 0, active: true });
+    else s.items.push({ id: uid(), name: it.name.trim(), unit: it.unit || 'pcs', category: it.category || '', minStock: it.minStock || 0, tax: it.tax ?? '', barcode: it.barcode ?? '', active: true });
   }),
   saveVendor: (v: Omit<Vendor, 'id'> & { id?: string }) => mutate('master.manage', '', s => {
     if (!v.name.trim()) throw new Error('Enter the vendor name');

@@ -3,9 +3,10 @@ import { actions, useAuth, useSnap, useStore } from '../store';
 import { brandsInStock, fifo, fifoPreview, fifoValue, isLowStock, itemName, knownBrands, ledger, onOrder, stockOnHand } from '../domain';
 import { brandLabel, normBrand } from '../shared/keys';
 import { Card, DateInput, Empty, Field, run } from '../ui';
+import { PrintLabels, ScanIssue } from './ScanStock';
 import { fmtDate, num, today } from '../utils';
 
-const DEPTS = ['Production', 'Cutting', 'Stitching', 'Assembly', 'Packing', 'Maintenance', 'Sampling'];
+export const DEPTS = ['Production', 'Cutting', 'Stitching', 'Assembly', 'Packing', 'Maintenance', 'Sampling'];
 
 const money = (v: { value: number; unknown: boolean }) => <>{num(v.value)}{v.unknown && <span title="Some stock has no cost (opening stock without a unit cost)" className="bad"> *</span>}</>;
 
@@ -26,10 +27,13 @@ export default function Stock() {
     <>
       <h2>Stock</h2>
       {snap.partial && <div className="note">Balances include everything; the log below shows movements since {fmtDate(snap.cutoff)}. Use “Load full history” (top bar) to see older ones.</div>}
+      {can('stock.issue') && <ScanIssue />}
       <div className="row" style={{ alignItems: 'flex-start' }}>
         {can('stock.issue') && <IssueForm />}
         {can('stock.adjust') && <AdjustForm />}
       </div>
+
+      <PrintLabels />
 
       <Card title="Stock on hand">
         <div className="row" style={{ marginBottom: 8 }}><input placeholder="Search items…" value={q} onChange={e => setQ(e.target.value)} /></div>
@@ -123,7 +127,7 @@ function IssueForm() {
     setBrand(bs.length === 1 ? bs[0] : bs.includes('') ? '' : '');
   };
   return (
-    <Card title="Issue stock (out)">
+    <Card title="Issue stock without scanning">
       <Field label="Item"><select value={itemId} onChange={e => pickItem(e.target.value)}><option value="">Select…</option>{s.items.filter(i => i.active).map(i => <option key={i.id} value={i.id}>{i.name}</option>)}</select></Field>
       {itemId && (brands.length > 1 || (brands.length === 1 && brands[0] !== '')) && (
         <Field label="Brand">

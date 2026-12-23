@@ -184,8 +184,17 @@ Anything short stays **pending with the vendor**:
 - The form shows *Ordered / Received before / Pending / Received now / Still pending after* and the ₹ value of what is still pending.
 - Only the received quantity goes into stock, and the invoice amount (and tax) is calculated on the received quantity only.
 - The PO becomes *Partially Received*, shows pending quantity **and pending value** on every line, and stays open until the balance arrives (a later receipt can complete it).
-- The invoice grand total can be left blank when it equals the system total.
 - Goods can be received against any **approved** PO straight away – Purchase does not have to mark it as sent first. Receiving an approved-but-unsent PO marks it "Sent to Vendor – Received directly" (shown in the history). Nothing else on the PO can change.
+
+## Scanner
+Scanning only says **which item** it is and counts quantity. Prices are never scanned or typed (FIFO / PO price as always).
+- **What can scan:** a USB or Bluetooth barcode scanner (plug in, click the scan box, scan), or the phone / laptop **camera** (*Scan with camera*; the app must be opened on its https:// address and the camera allowed).
+- **Goods in:** Goods Receipt → *Check items* → scan each piece. Every scan adds 1 to that PO line, never more than what is pending. An item that is not on the PO is refused with a low beep.
+- **Goods out:** Stock → *Scan to issue stock* → scan everything that leaves, correct quantities if needed, choose the department, **Issue**. All lines are saved together or not at all.
+- **Labels:** Stock → *Print scan labels* makes a PDF of QR stickers (A4 sheets, 24 labels of 70 × 37 mm, print at 100%). The label carries the item and brand, not the price.
+- **Barcodes already on the product:** the Admin adds them once under Items & Prices → Edit → *Edit item details* → *Barcodes* (or in the `Items` tab column **Barcodes**). Several: separate with commas. Only for one brand: `8901234567890=Kurlon`.
+- With the camera, the same code is counted again only after it has been out of view for about 1.5 seconds, so one piece is not counted twice. For large quantities scan once and type the number.
+- If a brand is renamed, print new labels for it.
 
 ## Dashboards for every role
 Each role's Dashboard opens with **one-tap buttons** for what it does most (New PO, Approvals, Receive goods, Issue stock, Payments & invoices, Items & prices) and then only the cards that role works with:

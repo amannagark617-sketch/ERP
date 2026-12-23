@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { actions, uploadFile, useAuth, useStore } from '../store';
 import { advanceAvailable, computeReceipt, itemName, itemTax, lineName, pendingQty, receivedQty, sameLine, stockOnHand, vendorOf } from '../domain';
 import { Card, DateInput, Field, FileInput, Link, go, run } from '../ui';
+import Scanner, { ScanResult } from '../Scanner';
+import { matchScan, resolveScan } from '../scan';
 import { inr, num, round2, today } from '../utils';
 
 interface Row { itemId: string; brand: string; selected: boolean; qty: number; poQty: number; tax: number }
@@ -24,6 +26,7 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
   const [more, setMore] = useState(false);
   const [rows, setRows] = useState<Row[]>(() =>
     (po?.lines ?? []).map(l => ({ itemId: l.itemId, brand: l.brand, selected: false, qty: 0, poQty: l.qty, tax: itemTax(s, l.itemId) })));
+  const [choice, setChoice] = useState<number[]>([]); // a scanned barcode that fits several brands on this PO
   const [queryNote, setQueryNote] = useState('');
 
   if (!po) return <p>PO not found.</p>;
@@ -39,6 +42,23 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
     const cap = mismatch ? Infinity : pendingNow(r);
     const qty = Math.max(0, Math.min(cap, Number.isFinite(q) ? q : 0));
     set(i, { qty, selected: qty > 0 });
+  };
+  // Scanning a piece = 1 more received on that line, never more than what is pending
+  const addScanned = (i: number): ScanResult => {
+    setChoice([]);
+    const r = rows[i], pend = pendingNow(r);
+    if (r.qty + 1 > pend && !mismatch) return { ok: false, text: pend === 0 ? `${lineName(s, r)} was already received in full` : `${lineName(s, r)}: all ${num(pend)} pending are already counted` };
+    setQty(i, r.qty + 1);
+    return { ok: true, text: `${lineName(s, r)} · ${num(r.qty + 1)} of ${num(pend)}` };
+  };
+  const onCode = (code: string): ScanResult => {
+    const hits = resolveScan(s, code);
+    if (!hits.length) return { ok: false, text: `“${code}” is not linked to any item. Tick the item below, or ask the Admin to add the barcode.` };
+    const on = matchScan(hits, rows);
+    if (!on.length) return { ok: false, text: `${lineName(s, { itemId: hits[0].itemId, brand: hits[0].brand ?? '' })} is not on this PO` };
+    const left = on.filter(r => pendingNow(r) - r.qty > 0);
+    if (left.length > 1) { setChoice(left.map(r => rows.indexOf(r))); return { ok: true, text: 'This code is used for more than one brand on the PO – choose which one below' }; }
+    return addScanned(rows.indexOf(left[0] ?? on[0]));
   };
   const after = (r: Row) => Math.max(0, round2(pendingNow(r) - (r.selected ? r.qty : 0)));
 
@@ -74,6 +94,8 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
 
   const body = (
     <>
+      <Scanner onCode={onCode} hint="Scan each piece as you unload it, or tick the items below." />
+      {choice.length > 0 && <div className="row" style={{ marginBottom: 8 }}>{choice.map(i => <button key={i} className="btn" onClick={() => addScanned(i)}>{lineName(s, rows[i])}</button>)}</div>}
       <div className="recv-bar">
         <div>
           <b>{picked.length}</b> of <b>{open.length}</b> item(s) ticked

@@ -613,4 +613,22 @@ await test('stock prices are automatic: Inventory cannot send a price or a tax %
   assert.match(commit('inventory', 'receipt.create', wrongTax).error, /Tax % comes from the Items tab/);
 });
 
+console.log('scanner');
+await test('several scanned items are issued in one save; one line over stock refuses the whole save; no price can come with it', () => {
+  const mv = (id, itemId, qty, extra = {}) => up('stock', { id, date: TODAY, itemId, brand: '', type: 'OUT', qty, toDept: 'Production', note: 'Scanned', receiptId: '', price: 0, taxRate: 0, ...extra });
+  const rows = () => host.read('Stock').length;
+  const n = rows();
+  assert.equal(commit('inventory', 'stock.issue', [mv('sc1', 'I5', 1), mv('sc2', 'I3', 999999)]).ok, false);
+  assert.equal(rows(), n, 'nothing saved when one line is refused');
+  assert.match(commit('inventory', 'stock.issue', [mv('sc3', 'I5', 1, { price: 5 })]).error, /picked automatically/);
+  const r = commit('inventory', 'stock.issue', [mv('sc4', 'I5', 1), mv('sc5', 'I3', 2)]);
+  assert.ok(r.ok, r.error); assert.equal(rows(), n + 2);
+});
+await test('barcodes are saved on the item by the Admin only', () => {
+  const it = boot('admin').data.items.find(i => i.id === 'I2');
+  assert.equal(commit('inventory', 'master.manage', [up('items', { ...it, barcode: '1' })]).code, 'FORBIDDEN');
+  assert.ok(commit('admin', 'master.manage', [up('items', { ...it, barcode: '08901234567890, 8902=Kurlon' })]).ok);
+  assert.equal(boot('inventory').data.items.find(i => i.id === 'I2').barcode, '08901234567890, 8902=Kurlon');
+});
+
 console.log(`\n${passed} passed`);

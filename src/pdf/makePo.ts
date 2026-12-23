@@ -25,6 +25,13 @@ function loadAssets(): Promise<PdfAssets> {
   return assets;
 }
 
+/** The same fonts, ready for jsPDF, for the label sheet. */
+export async function loadPdfFonts(): Promise<{ regular: string; semibold: string }> {
+  const a = await loadAssets();
+  const b64 = (u: Uint8Array) => { let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000)); return btoa(s); };
+  return { regular: b64(a.regular), semibold: b64(a.semibold) };
+}
+
 const split = (s: string | undefined) => String(s ?? '').split('|').map(x => x.trim()).filter(Boolean);
 
 /** Build the PO as a PDF (logo, vendor, items, terms, approvals) from what is on screen + the Settings tab. */

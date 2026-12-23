@@ -3,7 +3,7 @@ export type Role = string;
 /** Fields the server maintains on every stored row. */
 interface Sys { _v?: number; _at?: string; _by?: string }
 
-export interface Item extends Sys { id: string; name: string; unit: string; category: string; minStock: number; /** Tax % set by the Admin; blank = standard rate */ tax?: string; active: boolean }
+export interface Item extends Sys { id: string; name: string; unit: string; category: string; minStock: number; /** Tax % set by the Admin; blank = standard rate */ tax?: string; /** Maker's barcodes: `890123, 890456=Brand` */ barcode?: string; active: boolean }
 export interface VendorItem extends Sys { itemId: string; brand: string; price: number }
 export interface Vendor extends Sys {
   id: string;

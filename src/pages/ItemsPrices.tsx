@@ -5,6 +5,8 @@ import { normBrand, sameBrand } from '../shared/keys';
 import { Badge, Card, Empty, Field, Link, run } from '../ui';
 import { inr } from '../utils';
 import { Item } from '../types';
+import Scanner from '../Scanner';
+import { parseBarcodes } from '../scan';
 
 /** Item-centric view of the Prices tab: who sells each item, at what price, cheapest first. */
 export default function ItemsPrices() {
@@ -78,6 +80,7 @@ export default function ItemsPrices() {
 
 function ItemEditor({ item, onClose }: { item: Partial<Item> & { name: string }; onClose: () => void }) {
   const [d, setD] = useState(item);
+  const [scan, setScan] = useState(false);
   return (
     <Card title={d.id ? 'Edit item' : 'New item'}>
       <div className="form2">
@@ -86,7 +89,16 @@ function ItemEditor({ item, onClose }: { item: Partial<Item> & { name: string };
         <Field label="Category (optional)"><input value={d.category ?? ''} onChange={e => setD({ ...d, category: e.target.value })} /></Field>
         <Field label="Tax % (blank = standard rate)"><input value={d.tax ?? ''} onChange={e => setD({ ...d, tax: e.target.value })} placeholder="e.g. 18" /></Field>
         <Field label="Min stock (low-stock alert)"><input type="number" min={0} value={d.minStock ?? 0} onChange={e => setD({ ...d, minStock: +e.target.value })} /></Field>
+        <Field label="Barcodes on the product (optional)" hint="Comma between several. If a barcode belongs to one brand only: 8901234567890=Brand">
+          <input value={d.barcode ?? ''} onChange={e => setD({ ...d, barcode: e.target.value })} placeholder="e.g. 8901234567890" />
+        </Field>
       </div>
+      <p style={{ margin: '0 0 10px' }}><button className="btn sm" onClick={() => setScan(!scan)}>{scan ? 'Stop scanning' : 'Scan a barcode'}</button></p>
+      {scan && <Scanner hint="Scan the barcode printed on the product to link it to this item." onCode={code => {
+        if (parseBarcodes(d.barcode).some(b => b.code === parseBarcodes(code)[0]?.code)) return { ok: false, text: `${code} is already linked` };
+        setD({ ...d, barcode: [d.barcode, code].filter(Boolean).join(', ') });
+        return { ok: true, text: `${code} added – press Save item` };
+      }} />}
       <div className="row">
         <button className="btn primary" onClick={async () => { if (await run(() => actions.saveItem(d))) onClose(); }}>Save item</button>
         <button className="btn" onClick={onClose}>Cancel</button>

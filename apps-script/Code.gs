@@ -421,6 +421,7 @@ var Core = (() => {
         c("category", "Category"),
         c("minStock", "Min Stock (low-stock alert)", "num"),
         c("tax", "Tax % (blank = standard rate)"),
+        c("barcode", "Barcodes (optional, comma separated)"),
         c("active", "Active (Yes/No)", "bool", true)
       ]
     },
