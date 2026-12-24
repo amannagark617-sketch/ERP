@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import type { SheetId } from '../pdf/labels';
 import { actions, useAuth, useStore } from '../store';
 import { brandsInStock, fifo, fifoPreview, itemOf, lineName, stockOnHand } from '../domain';
 import { QtyHelp, scanStep } from '../QtyHelp';
@@ -135,7 +136,7 @@ export function PrintLabels() {
   const [q, setQ] = useState('');
   const [n, setN] = useState<Record<string, number>>({});
   const [group, setGroup] = useState(''), [cat, setCat] = useState(''), [stocked, setStocked] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(false), [sheet, setSheet] = useState<SheetId>('64x34');
   if (!can('master.manage')) return null; // only the Admin makes QR labels
   const all = s.items.filter(i => i.active).flatMap(i => { const bs = allBrands(s, i.id); return (bs.length ? bs : ['']).map(brand => ({ itemId: i.id, brand, code: labelCode(i.id, brand) })); });
   const list = all.filter(p => {
@@ -166,15 +167,16 @@ export function PrintLabels() {
             ))}</tbody>
           </table></Table>
           {list.length > 50 && <p className="mut small">First 50 of {list.length}. Search to find others.</p>}
+          <Field label="Sticker sheet (A4, 24 labels)"><select value={sheet} onChange={e => setSheet(e.target.value as SheetId)}><option value="64x34">64 × 34 mm (Oddy ST-24, Desmat A4ST24)</option><option value="70x37">70 × 37 mm</option></select></Field>
           <button className="btn primary" style={{ marginTop: 10 }} disabled={!total || busy} onClick={async () => {
             setBusy(true);
             await run(async () => {
               const [{ buildLabels }, fonts] = await Promise.all([import('../pdf/labels'), loadPdfFonts()]);
-              downloadPdf(buildLabels(chosen.map(p => ({ code: p.code, name: itemOf(s, p.itemId)!.name, brand: p.brand, unit: itemOf(s, p.itemId)!.unit, count: n[p.code] })), fonts), 'Scan labels.pdf');
+              downloadPdf(buildLabels(chosen.map(p => ({ code: p.code, name: itemOf(s, p.itemId)!.name, brand: p.brand, unit: itemOf(s, p.itemId)!.unit, count: n[p.code] })), fonts, sheet), 'Scan labels.pdf');
             });
             setBusy(false);
           }}>{busy ? 'Making PDF…' : `Download ${total} label${total === 1 ? '' : 's'} (PDF)`}</button>
-          <p className="mut" style={{ margin: '8px 0 0' }}>Use A4 sticker sheets with 24 labels (70 × 37 mm) and print at 100% / “Actual size”.</p>
+          <p className="mut" style={{ margin: '8px 0 0' }}>Print at 100% / “Actual size”. Try one page on plain paper first.</p>
         </>
       )}
     </Card>
