@@ -1,5 +1,5 @@
 import { Component, Fragment, ReactElement, ReactNode, Suspense, lazy, useEffect, useState } from 'react';
-import { goLogin, init, logout, reload, useSnap, useStore } from './store';
+import { goLogin, goSetup, init, logout, reload, useSnap, useStore } from './store';
 import { api, getApiUrl, linkedUrl, saveApiUrl } from './api';
 import { SERVER_URL } from './serverUrl';
 import { SERVER_VERSION } from './shared/version';
@@ -81,6 +81,7 @@ async function start() {
     }
   }
   await init();
+  if (!SERVER_URL && location.hash === '#setup') goSetup(); // for the Admin only, when the server address has changed: no button leads here
 }
 
 const ICON: Record<string, ReactElement> = {

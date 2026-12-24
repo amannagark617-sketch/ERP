@@ -70,7 +70,7 @@ async function call(req: Record<string, unknown>): Promise<any> {
     r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(req), signal: stop.signal });
   } catch {
     clearTimeout(timer);
-    throw new ApiError('Cannot reach the server. Check the internet connection and the Web app URL.', 'NETWORK');
+    throw new ApiError('Cannot reach the server. Check the internet connection and try again.', 'NETWORK');
   }
   try { res = await r.json(); } catch { throw new ApiError('The server did not return valid data. Is the Web app URL correct and access set to "Anyone"?', 'NETWORK'); } finally { clearTimeout(timer); }
   if (!res.ok) throw new ApiError(res.error || 'Request failed', res.code);

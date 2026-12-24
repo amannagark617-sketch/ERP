@@ -1,9 +1,8 @@
 import { FormEvent, useState } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import { api, disconnect, getApiUrl, saveApiUrl, urlProblem } from '../api';
-import { goLogin, goSetup, hasSession, lastLogin, login, retry } from '../store';
+import { goLogin, hasSession, lastLogin, login, retry } from '../store';
 import { Field } from '../ui';
-import { SERVER_URL } from '../serverUrl';
 
 const Logo = () => <img src={import.meta.env.BASE_URL + 'logo.png'} alt="Little Nap Recliners" />;
 
@@ -69,7 +68,7 @@ export function Login({ notice }: { notice?: string }) {
       <label className="check" style={{ marginBottom: 16 }}><input type="checkbox" checked={keep} onChange={e => setKeep(e.target.checked)} /> Keep me signed in on this device</label>
       {err && <div className="warn" role="alert">{err}{notice && err === notice && hasSession() && <> <a href="#/" onClick={() => retry()}>Try again</a></>}</div>}
       <button className="btn primary big" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
-      <div className="authfoot"><span className="mut">Forgot it? Ask your Admin for a new password.</span>{!SERVER_URL && <a href="#/" onClick={() => goSetup()}>Connection</a>}</div>
+      <div className="authfoot"><span className="mut">Forgot it? Ask your Admin for a new password.</span></div>
     </form></div>
   );
 }
