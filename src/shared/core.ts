@@ -6,7 +6,7 @@ import { parsePack, q6 } from './pack';
 import { FifoBase, fifoEvent, runFifo } from './fifo';
 import { DATA_TABLES, Dress, TABLES, TableKey, allCols, def, dressOf, fromSheet, toSheet } from './schema';
 import { parseDateTime, showDate, showDateTime } from './dates';
-import { itemTaxRate, parseRates } from './tax';
+import { itemTaxRate, parseRates } from './keys';
 import { sha256 } from './sha256';
 import { configSeed } from './seed';
 import { approversOf, routeFor } from './approval';

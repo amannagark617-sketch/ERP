@@ -456,6 +456,18 @@ var Core = (() => {
   };
   var stockKey = (itemId, brand) => itemId + "|" + normBrand(brand).toLowerCase();
   var sameBrand = (a, b) => normBrand(a).toLowerCase() === normBrand(b).toLowerCase();
+  function parseRates(setting) {
+    const r = String(setting || "").split(",").map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n >= 0);
+    return r.length ? r : [0, 5, 18];
+  }
+  function standardTax(rates) {
+    return rates.indexOf(18) >= 0 ? 18 : rates[0];
+  }
+  function itemTaxRate(cell, rates) {
+    const t = String(cell != null ? cell : "").trim().replace("%", "");
+    const n = Number(t);
+    return t !== "" && Number.isFinite(n) && n >= 0 ? n : standardTax(rates);
+  }
 
   // src/shared/fifo.ts
   var r2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
@@ -914,20 +926,6 @@ var Core = (() => {
       else r[col.header] = v == null ? "" : String(v);
     }
     return r;
-  }
-
-  // src/shared/tax.ts
-  function parseRates(setting) {
-    const r = String(setting || "").split(",").map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n >= 0);
-    return r.length ? r : [0, 5, 18];
-  }
-  function standardTax(rates) {
-    return rates.indexOf(18) >= 0 ? 18 : rates[0];
-  }
-  function itemTaxRate(cell, rates) {
-    const t = String(cell != null ? cell : "").trim().replace("%", "");
-    const n = Number(t);
-    return t !== "" && Number.isFinite(n) && n >= 0 ? n : standardTax(rates);
   }
 
   // src/shared/sha256.ts

@@ -6,7 +6,7 @@ import { lineKey, normBrand, sameBrand, stockKey } from './shared/keys';
 import { FifoBase, FifoEvent, FifoRun, fifoEvent, runFifo } from './shared/fifo';
 import { q6 } from './shared/pack';
 import { showDate } from './shared/dates';
-import { itemTaxRate } from './shared/tax';
+import { itemTaxRate } from './shared/keys';
 import { perState, stockIndex, suggestOrder } from './levels';
 
 export const poValue = (po: PurchaseOrder) => round2(po.lines.reduce((s, l) => s + l.qty * l.price, 0));
