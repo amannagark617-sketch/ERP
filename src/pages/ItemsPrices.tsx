@@ -1,7 +1,7 @@
 import { Fragment, useMemo, useState } from 'react';
 import { Plus, Upload } from 'lucide-react';
 import { actions, useAuth, useStore } from '../store';
-import { fifo, hasStockEntries, knownBrands, offersFor, lineName, poOf, vendorOf } from '../domain';
+import { fifo, hasStockEntries, knownBrands, offersFor, otherNames, lineName, poOf, vendorOf } from '../domain';
 import { normBrand, sameBrand } from '../shared/keys';
 import { Badge, Card, DateInput, Empty, Field, Link, PageHead, SearchBox, SaveButton, Stat, Table, run, sure, tap, toast } from '../ui';
 import { openingValue, planImport } from '../importItems';
@@ -22,7 +22,7 @@ export default function ItemsPrices() {
   const [group, setGroup] = useState(''), [cat, setCat] = useState(''), [limit, setLimit] = useState(50), [importing, setImporting] = useState(false);
   const [adding, setAdding] = useState(false);
   const [showInactive, setShowInactive] = useState(false);
-  const list = s.items.filter(i => (showInactive || i.active) && (!q || matches(i, q)) && (!group || i.group === group) && (!cat || i.category === cat));
+  const list = s.items.filter(i => (showInactive || i.active) && (!q || matches(i, q, otherNames(s))) && (!group || i.group === group) && (!cat || i.category === cat));
   const queries = s.pos.flatMap(p => p.lines.filter(l => l.queryStatus === 'Open').map(l => ({ po: p, line: l })));
 
   return (
@@ -145,7 +145,7 @@ function PriceEditor({ item }: { item: Item }) {
   const s = useStore();
   const [vendorId, setVendorId] = useState('');
   const [brand, setBrand] = useState('');
-  const [price, setPrice] = useState(0);
+  const [price, setPrice] = useState(0), [theirs, setTheirs] = useState('');
   const [edit, setEdit] = useState(false);
   const rows = s.vendors.flatMap(v => v.items.filter(x => x.itemId === item.id).map(x => ({ v, x })));
   const inUse = s.pos.some(p => p.lines.some(l => l.itemId === item.id));
@@ -154,16 +154,17 @@ function PriceEditor({ item }: { item: Item }) {
     <div className="payform" style={{ maxWidth: 'none' }}>
       <b>Prices for {item.name}</b>
       <Table><table style={{ margin: '6px 0' }}>
-        <thead><tr><th>Vendor</th><th>Brand</th><th>Price</th><th></th></tr></thead>
+        <thead><tr><th>Vendor</th><th>Vendor’s name for it</th><th>Brand</th><th>Price</th><th></th></tr></thead>
         <tbody>
-        {rows.map(({ v, x }) => <PriceRow key={v.id + '|' + x.brand} vendorName={v.name} vendorId={v.id} itemId={item.id} brand={x.brand} price={x.price} />)}
+        {rows.map(({ v, x }) => <PriceRow key={v.id + '|' + x.brand} vendorName={v.name} vendorId={v.id} itemId={item.id} brand={x.brand} price={x.price} theirs={x.theirName ?? ''} />)}
         <tr>
           <td><select value={vendorId} onChange={e => setVendorId(e.target.value)}><option value="">Add a vendor…</option>{s.vendors.filter(v => v.active).map(v => <option key={v.id} value={v.id}>{v.name}</option>)}</select></td>
+          <td><input placeholder="If different" aria-label="Vendor’s name for it" value={theirs} onChange={e => setTheirs(e.target.value)} /></td>
           <td><input list={'brands-' + item.id} placeholder="Brand (optional)" style={{ width: 150 }} value={brand} onChange={e => setBrand(e.target.value)} />
             <datalist id={'brands-' + item.id}>{knownBrands(s, item.id).map(b => <option key={b} value={b} />)}</datalist></td>
           <td><input type="number" min={0} placeholder="Price" style={{ width: 110 }} value={price || ''} onChange={e => setPrice(+e.target.value)} /></td>
           <td><button className="btn sm primary" disabled={!vendorId || !(price >= 0) || exists} title={exists ? 'This vendor already has a price for this brand' : ''}
-            onClick={async () => { if (await run(() => actions.setPrice(vendorId, item.id, normBrand(brand), price))) { setVendorId(''); setBrand(''); setPrice(0); } }}>Add</button></td>
+            onClick={async () => { if (await run(() => actions.setPrice(vendorId, item.id, normBrand(brand), price, theirs))) { setVendorId(''); setTheirs(''); setBrand(''); setPrice(0); } }}>Add</button></td>
         </tr>
         </tbody>
       </table></Table>
@@ -177,17 +178,18 @@ function PriceEditor({ item }: { item: Item }) {
   );
 }
 
-function PriceRow({ vendorName, vendorId, itemId, brand, price }: { vendorName: string; vendorId: string; itemId: string; brand: string; price: number }) {
-  const [p, setP] = useState(price);
+function PriceRow({ vendorName, vendorId, itemId, brand, price, theirs }: { vendorName: string; vendorId: string; itemId: string; brand: string; price: number; theirs: string }) {
+  const [p, setP] = useState(price), [t, setT] = useState(theirs);
   const s = useStore();
   const used = s.pos.filter(x => x.vendorId === vendorId && x.lines.some(l => l.itemId === itemId && sameBrand(l.brand, brand))).map(x => poOf(s, x.id)?.poNo);
   return (
     <tr>
       <td>{vendorName}{vendorOf(s, vendorId)?.msme && ' (MSME)'}</td>
+      <td><input placeholder="If different" aria-label={`${vendorName}’s name for it`} value={t} onChange={e => setT(e.target.value)} /></td>
       <td>{brand || <span className="mut">—</span>}</td>
       <td><input type="number" min={0} style={{ width: 110 }} value={p} onChange={e => setP(+e.target.value)} /></td>
       <td className="row">
-        <button className="btn sm primary" disabled={p === price} onClick={() => run(() => actions.setPrice(vendorId, itemId, brand, p))}>Save</button>
+        <button className="btn sm primary" disabled={p === price && t.trim() === theirs} onClick={() => run(() => actions.setPrice(vendorId, itemId, brand, p, t), 'Saved')}>Save</button>
         <button className="btn sm danger" title={used.length ? `Used on ${used.length} PO(s); those keep their price` : ''} onClick={async () => { if (await sure('Remove this price?', `${vendorName} will no longer be offered for this item.`, 'Remove', true)) run(() => actions.setPrice(vendorId, itemId, brand, undefined)); }}>Remove</button>
       </td>
     </tr>

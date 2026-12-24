@@ -53,5 +53,14 @@ const issue = q => store.actions.issueMany([{ itemId: item.id, brand, qty: q }],
   await store.actions.saveItem({ id: item.id, name: item.name, minStock: 7 });
   const now = host.read('Items').find(r => r['Item ID'] === item.id); assert.equal(now.Category, 'By hand'); assert.equal(+now['Min Stock Alert'] || +Object.entries(now).find(([k]) => /^Min/i.test(k))[1], 7);
 }
+{ // a vendor's own name for an item: saved next to the price, found by search, never used for two items, and a price change keeps it
+  const v = S().vendors.find(x => x.items.length > 1), [a, b] = v.items, row = () => host.read('Prices').find(r => r['Vendor ID'] === v.id && r['Item ID'] === a.itemId && r.Brand === a.brand);
+  await store.actions.setPrice(v.id, a.itemId, a.brand, a.price, ' Rec Mech M-1 ');
+  assert.equal(row()["Vendor's Item Name (optional)"], 'Rec Mech M-1'); await store.reload();
+  assert.equal(dom.theirName(S(), v.id, a), 'Rec Mech M-1'); assert.match(dom.otherNames(S()).get(a.itemId), /Rec Mech/);
+  await assert.rejects(store.actions.setPrice(v.id, b.itemId, b.brand, b.price, 'rec mech m-1'), /already uses/);
+  await store.actions.setPrice(v.id, a.itemId, a.brand, a.price + 5); assert.equal(row()["Vendor's Item Name (optional)"], 'Rec Mech M-1'); assert.equal(+row()['Agreed Price (Rs)'], a.price + 5);
+  await store.actions.setPrice(v.id, a.itemId, a.brand, a.price, ''); assert.equal(row()["Vendor's Item Name (optional)"], '');
+}
 console.log('Saving with a bad connection passed');
 process.exit(0);

@@ -2,7 +2,7 @@ import { parsePack } from '../shared/pack';
 import { AppState, PurchaseOrder } from '../types';
 import { cfg } from '../config';
 import { fetchHistory } from '../store';
-import { itemOf, vendorOf } from '../domain';
+import { itemOf, theirName, vendorOf } from '../domain';
 import type { PdfAssets, PoDoc } from './poPdf';
 
 let assets: Promise<PdfAssets> | null = null;
@@ -53,7 +53,7 @@ export async function makePoPdf(s: AppState, po: PurchaseOrder): Promise<{ data:
       name: v?.name ?? '(vendor)', contact: v?.contact ?? '', email: v?.email ?? '', phone: v?.whatsapp ?? '',
       address: [v?.address, v?.city, v?.state].filter(Boolean).join(', '), gstin: v?.gstin ?? '', pan: v?.pan ?? '', msme: !!v?.msme, msmeType: v?.msmeType ?? '', udyamNo: v?.udyamNo ?? '',
     },
-    lines: po.lines.map(l => ({ name: packed(itemOf(s, l.itemId), l.qty) || l.itemId, brand: l.brand ?? '', unit: itemOf(s, l.itemId)?.unit ?? '', qty: l.qty, price: l.price })),
+    lines: po.lines.map(l => ({ name: (packed(itemOf(s, l.itemId), l.qty) || l.itemId) + (theirName(s, po.vendorId, l) ? `\nYour item: ${theirName(s, po.vendorId, l)}` : ''), brand: l.brand ?? '', unit: itemOf(s, l.itemId)?.unit ?? '', qty: l.qty, price: l.price })),
     approvals,
     standardTerms: split(st.PoTerms),
     draft: !issued,

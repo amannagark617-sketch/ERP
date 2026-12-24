@@ -519,19 +519,21 @@ export const actions = {
     if (s.vendors.some(x => x.id !== v.id && x.name.trim().toLowerCase() === v.name.trim().toLowerCase())) throw new Error('A vendor with this name already exists');
     if (v.id) {
       const cur = s.vendors.find(x => x.id === v.id)!;
-      const items = v.items.map(i => ({ ...(cur.items.find(c => sameLine(c, i)) ?? {}), itemId: i.itemId, brand: normBrand(i.brand), price: i.price })); // keep row versions
+      const items = v.items.map(i => ({ ...(cur.items.find(c => sameLine(c, i)) ?? {}), itemId: i.itemId, brand: normBrand(i.brand), price: i.price, theirName: (i.theirName ?? '').trim() })); // keep row versions
       Object.assign(cur, v, { items });
     } else s.vendors.push({ ...v, id: uid() } as Vendor);
   }),
   /** Set (or with undefined, remove) one vendor's price for one item in one brand. */
-  setPrice: (vendorId: string, itemId: string, brand: string, price: number | undefined) => mutate('master.manage', '', s => {
+  setPrice: (vendorId: string, itemId: string, brand: string, price: number | undefined, theirs?: string) => mutate('master.manage', '', s => {
     const v = vendorOf(s, vendorId);
     if (!v) throw new Error('Unknown vendor');
     const b = normBrand(brand);
     if (price === undefined) { v.items = v.items.filter(i => !sameLine(i, { itemId, brand: b })); return; }
     if (!(price >= 0)) throw new Error('Enter a valid price');
     const cur = v.items.find(i => sameLine(i, { itemId, brand: b }));
-    if (cur) cur.price = price; else v.items.push({ itemId, brand: b, price });
+    const name = theirs?.trim(), twin = name && v.items.find(i => i.itemId !== itemId && (i.theirName ?? '').toLowerCase() === name.toLowerCase());
+    if (twin) throw new Error(`${v.name} already uses “${name}” for ${itemOf(s, twin.itemId)?.name}`);
+    if (cur) { cur.price = price; if (name !== undefined) cur.theirName = name; } else v.items.push({ itemId, brand: b, price, theirName: name ?? '' });
   }),
 };
 

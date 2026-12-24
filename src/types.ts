@@ -8,7 +8,7 @@ export interface Item extends Sys { id: string; name: string; unit: string; cate
   /** e.g. `1 roll = 25 mtr`, see shared/pack.ts */ pack?: string; /** The company's own code */ code?: string; /** Domestic, OKIN, La-Z-Boy… */ group?: string;
   /** Maximum level = daily use x lead time x safety factor. Daily use blank/0 = worked out from issues */ dailyUse?: number; leadDays?: number; safety?: number;
   /** Tax % set by the Admin; blank = standard rate */ tax?: string; /** Maker's barcodes: `890123, 890456=Brand` */ barcode?: string; active: boolean }
-export interface VendorItem extends Sys { itemId: string; brand: string; price: number }
+export interface VendorItem extends Sys { itemId: string; brand: string; price: number; /** what this vendor calls the item on its bills */ theirName?: string }
 export interface Vendor extends Sys {
   id: string;
   name: string;

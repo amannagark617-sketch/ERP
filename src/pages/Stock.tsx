@@ -1,7 +1,7 @@
 import { Fragment, useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
 import { useAuth, useSnap, useStore } from '../store';
-import { brandsInStock, cheapestPerBrand, fifo, fifoKeys, fifoValue, FifoResult, isOpenPO, itemOf, ledger, offersFor, onOrder, orderNow, pendingQty, planned, stockOnHand, toOrder as toOrderList } from '../domain';
+import { brandsInStock, cheapestPerBrand, fifo, fifoKeys, fifoValue, FifoResult, isOpenPO, itemOf, ledger, offersFor, onOrder, orderNow, otherNames, pendingQty, planned, stockOnHand, toOrder as toOrderList } from '../domain';
 import { resolveScan } from '../scan';
 import { BANDS, Band, idleDays, levelOf } from '../levels';
 import { otherUnit, parsePack } from '../shared/pack';
@@ -52,7 +52,7 @@ export default function Stock({ tab }: { tab?: string }) {
 const Money = ({ v }: { v: { value: number; unknown: boolean } }) => <>{inr(v.value)}{v.unknown && <span title="Part of this stock has no known cost" className="bad"> *</span>}</>;
 export const groupsOf = (s: AppState) => [...new Set(s.items.filter(i => i.active).map(i => i.group || ''))].sort();
 export const categoriesOf = (s: AppState, group = '') => [...new Set(s.items.filter(i => i.active && i.category && (!group || (i.group || '') === group)).map(i => i.category))].sort();
-export const matches = (i: Item, q: string) => { const t = `${i.name} ${i.code ?? ''} ${i.category} ${i.group ?? ''}`.toLowerCase(); return q.toLowerCase().split(/\s+/).every(w => t.includes(w)); };
+export const matches = (i: Item, q: string, names?: Map<string, string>) => { const t = `${i.name} ${i.code ?? ''} ${i.category} ${i.group ?? ''} ${names?.get(i.id) ?? ''}`.toLowerCase(); return q.toLowerCase().split(/\s+/).every(w => t.includes(w)); };
 
 function OnHand() {
   const s = useStore();
@@ -68,7 +68,7 @@ function OnHand() {
   const isLow = (r: (typeof rows)[number]) => due.has(r.i);
   // a scanned label opens that item
   const enter = () => { const h = resolveScan(s, q)[0]; if (h) { setQ(s.items.find(i => i.id === h.itemId)!.name); setGroup(''); setCat(''); setShow(''); setOpen(h.itemId); } };
-  const list = inGroup.filter(r => (!cat || r.i.category === cat) && (!q || matches(r.i, q))
+  const list = inGroup.filter(r => (!cat || r.i.category === cat) && (!q || matches(r.i, q, otherNames(s)))
     && (!show || (show === 'low' ? isLow(r) : show === 'stock' ? r.have > 0 : r.l.band === show)));
   if (!rows.length) return <Card><Empty>No items yet. The Admin adds them under Items &amp; Prices.</Empty></Card>;
   return (
@@ -140,7 +140,7 @@ export function ItemHistory({ item, f }: { item: Item; f: FifoResult }) {
       <div className="grid2">
         <div><h3>Who sells it</h3>
           {!offers.length ? <Empty>No vendor price yet.</Empty> : <Table><table><thead><tr><th>Vendor</th><th className="r">Price</th></tr></thead>
-            <tbody>{offers.map((o, k) => <tr key={k}><td>{sees('Vendors') ? <Link to={'/vendors/' + o.vendor.id}>{o.vendor.name}</Link> : o.vendor.name}{o.brand && <span className="brandtag">{o.brand}</span>}{offers.length > 1 && best.get(o.brand.toLowerCase()) === o && <span className="ok small"> cheapest</span>}</td><td className="r">{inr(o.price)}</td></tr>)}</tbody></table></Table>}
+            <tbody>{offers.map((o, k) => <tr key={k}><td>{sees('Vendors') ? <Link to={'/vendors/' + o.vendor.id}>{o.vendor.name}</Link> : o.vendor.name}{o.brand && <span className="brandtag">{o.brand}</span>}{o.theirName && <div className="mut small">calls it “{o.theirName}”</div>}{offers.length > 1 && best.get(o.brand.toLowerCase()) === o && <span className="ok small"> cheapest</span>}</td><td className="r">{inr(o.price)}</td></tr>)}</tbody></table></Table>}
           {coming.length > 0 && <p>On order: {coming.map(({ p, n }, k) => <span key={k}>{k > 0 && ', '}{num(n)} in {sees('Purchase Orders') ? <Link to={'/pos/' + p.id}>{p.poNo}</Link> : p.poNo} ({fmtDate(p.expectedDate)})</span>)}</p>}
         </div>
         <div><h3>Batches on the shelf</h3>

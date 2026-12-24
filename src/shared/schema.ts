@@ -71,7 +71,7 @@ export const TABLES = {
   prices: {
     sheet: 'Prices', id: 'id', kind: 'data', color: MASTER, deriveId: (r: any) => (r.vendorId && r.itemId ? lineKey(r.vendorId, r.itemId, r.brand) : ''),
     cols: [
-      c('id', 'Key (auto)'), c('vendorName', 'Vendor Name'), c('itemName', 'Item Name'), c('brand', 'Brand'), c('price', 'Agreed Price (Rs)', 'num'),
+      c('id', 'Key (auto)'), c('vendorName', 'Vendor Name'), c('itemName', 'Item Name'), c('theirName', 'Vendor\'s Item Name (optional)'), c('brand', 'Brand'), c('price', 'Agreed Price (Rs)', 'num'),
       c('vendorId', 'Vendor ID'), c('itemId', 'Item ID'),
     ],
   },
@@ -150,7 +150,7 @@ const NOTES: Partial<Record<TableKey, Record<string, string>>> = {
     leadDays: 'Days from ordering to delivery.', safety: 'Blank = 1. Maximum stock = daily use x lead time x safety factor.', minStock: 'The app warns when stock falls to this quantity.', tax: 'Blank = standard rate.',
     barcode: 'Codes printed on the product, with commas between them.', active: 'No = hidden in the app. Use this instead of deleting the row.',
   },
-  prices: { vendorName: 'Pick from the list.', itemName: 'Pick from the list.', brand: 'Leave blank if there is no brand.', price: 'One row for each vendor, item and brand. POs already made keep their old price.' },
+  prices: { vendorName: 'Pick from the list.', itemName: 'Pick from the list.', theirName: 'What this vendor calls the item on its bill, if different from our name.', brand: 'Leave blank if there is no brand.', price: 'One row for each vendor, item and brand. POs already made keep their old price.' },
   payments: { amount: 'Numbers only. A wrong entry can be corrected here.' },
   stock: { itemName: 'You can type a correction in the next empty row: Date, Item, Quantity and a Note.', type: 'Blank or ADJUST = correction. OUT = issued. IN is written by goods receipts.', qty: 'For a correction: plus adds, minus removes.', price: 'Only for opening stock or corrections that add. Purchases take the PO price.' },
 };

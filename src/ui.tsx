@@ -2,7 +2,7 @@ import { ReactNode, useEffect, useId, useLayoutEffect, useRef, useState, useSync
 import { CircleAlert, CircleCheck, Search, X } from 'lucide-react';
 import { fmtDate, inr, num, today } from './utils';
 import { actions, fetchFile, loadFullHistory, uploadFile, useAuth, useSnap, useStore } from './store';
-import { poValue, stockOnHand } from './domain';
+import { poValue, otherNames, stockOnHand } from './domain';
 import type { AppState, PurchaseOrder } from './types';
 
 // ------------------------------------------------------------------ messages & questions
@@ -143,8 +143,8 @@ export const SearchBox = ({ value, onChange, placeholder, onEnter }: { value: st
 
 /** Items whose name, code or category contains every typed word. */
 export const findItems = (s: AppState, q: string, inStock?: boolean) => {
-  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-  return s.items.filter(i => i.active && words.every(w => `${i.name} ${i.code ?? ''} ${i.category}`.toLowerCase().includes(w)) && (!inStock || stockOnHand(s, i.id) > 0)).slice(0, 40);
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean), names = otherNames(s);
+  return s.items.filter(i => i.active && words.every(w => `${i.name} ${i.code ?? ''} ${i.category} ${names.get(i.id) ?? ''}`.toLowerCase().includes(w)) && (!inStock || stockOnHand(s, i.id) > 0)).slice(0, 40);
 };
 /** Find an item by typing part of its name or code (a drop-down with a thousand items is unusable). */
 export function ItemPicker({ onPick, inStock, placeholder = 'Type an item name or code…', clear = true, value = '' }: { onPick: (id: string) => void; inStock?: boolean; placeholder?: string; clear?: boolean; value?: string }) {

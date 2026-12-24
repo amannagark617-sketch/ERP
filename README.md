@@ -17,6 +17,10 @@ The app starts **empty** – no sample data.
 
 ---
 
+## A vendor uses another name for an item
+
+Keep ONE name of your own per item. Items & Prices → Edit → **Vendor’s name for it** (or the Prices tab, column *Vendor's Item Name*) holds what that vendor writes on the bill. It is shown on the PO, on the PO PDF and when goods are received, and search finds the item by it.
+
 ## The 12 tabs
 
 Tab colours tell you what to touch: **orange = access/settings**, **green = master data**, **grey = written by the app (read-only for you)**.

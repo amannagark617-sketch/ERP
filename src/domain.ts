@@ -117,9 +117,20 @@ export function ledger(s: AppState) {
 // ---------------------------------------------------------------- prices
 /** Every vendor offer for an item (each brand separately), cheapest first. */
 export function offersFor(s: AppState, itemId: string) {
-  return s.vendors.filter(v => v.active).flatMap(v => v.items.filter(i => i.itemId === itemId).map(i => ({ vendor: v, brand: normBrand(i.brand), price: i.price })))
+  return s.vendors.filter(v => v.active).flatMap(v => v.items.filter(i => i.itemId === itemId).map(i => ({ vendor: v, brand: normBrand(i.brand), price: i.price, theirName: i.theirName })))
     .sort((a, b) => a.price - b.price);
 }
+/** What this vendor calls the item on its bill ('' = the same name as ours). */
+export const theirName = (s: AppState, vendorId: string, l: { itemId: string; brand?: string }) => {
+  const list = vendorOf(s, vendorId)?.items.filter(i => i.itemId === l.itemId && i.theirName) ?? [];
+  return (list.find(i => sameBrand(i.brand, l.brand)) ?? list[0])?.theirName ?? '';
+};
+/** Every vendor's name for an item, so a search finds it by any of them. */
+export const otherNames = perState(s => {
+  const m = new Map<string, string>();
+  s.vendors.forEach(v => v.items.forEach(i => { if (i.theirName) m.set(i.itemId, `${m.get(i.itemId) ?? ''} ${i.theirName}`); }));
+  return m;
+});
 /** The cheapest offer of each brand (the fair comparison: same item, same brand). */
 export function cheapestPerBrand(offers: ReturnType<typeof offersFor>) {
   const best = new Map<string, (typeof offers)[number]>();

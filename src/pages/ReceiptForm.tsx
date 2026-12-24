@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { actions, uploadFile, useAuth, useStore } from '../store';
-import { advanceAvailable, computeReceipt, itemName, itemOf, itemTax, lineName, maxReceive, pendingQty, sameLine, vendorOf } from '../domain';
+import { advanceAvailable, computeReceipt, itemName, itemOf, itemTax, lineName, maxReceive, pendingQty, sameLine, theirName, vendorOf } from '../domain';
 import { Receipt } from '../types';
 import { Card, DateInput, Field, FileInput, Link, go, run, SaveButton, Table, toast } from '../ui';
 import { QtyHelp, scanStep } from '../QtyHelp';
@@ -124,7 +124,7 @@ export default function ReceiptForm({ poId, inline, onDone }: { poId: string; in
             <tr key={r.itemId + '|' + r.brand} className={done ? 'sub' : r.selected ? 'picked' : ''}>
               <td><input type="checkbox" className="big" checked={r.selected} disabled={done}
                 onChange={e => (e.target.checked ? setQty(i, pend) : setQty(i, 0))} aria-label={`Received ${lineName(s, r)}`} /></td>
-              <td><b>{itemName(s, r.itemId)}</b>{r.brand && <span className="brandtag">{r.brand}</span>}<div className="mut" style={{ fontSize: 12 }}>{inr(price(r))} · {r.tax}% tax</div></td>
+              <td><div><b>{itemName(s, r.itemId)}</b>{r.brand && <span className="brandtag">{r.brand}</span>}{theirName(s, po.vendorId, r) && <div className="small">On the bill: <b>{theirName(s, po.vendorId, r)}</b></div>}<div className="mut" style={{ fontSize: 12 }}>{inr(price(r))} · {r.tax}% tax</div></div></td>
               <td className="r nw"><span><b>{num(pend)}</b> {itemOf(s, r.itemId)?.unit}<span className="mut small blk">of {num(po.lines.find(l => sameLine(l, r))!.qty)}</span></span></td>
               <td>{done ? <span className="ok">complete</span> : (
                 <span className="stepper">

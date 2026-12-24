@@ -62,12 +62,12 @@ export default function PoForm({ id, vendor: startVendor }: { id?: string; vendo
         {!vendor ? <p className="empty">Select a vendor to see its items and prices.</p> : (
           <Table><table>
             <thead><tr><th>Item</th><th className="r">Price</th><th className="r">Quantity</th><th className="r">Amount</th></tr></thead>
-            <tbody>{vendor.items.filter(vi => itemOf(s, vi.itemId)?.active !== false && (!q || (itemOf(s, vi.itemId)?.name ?? '').toLowerCase().includes(q.toLowerCase()) || qty[stockKey(vi.itemId, vi.brand)] > 0)).map(vi => {
+            <tbody>{vendor.items.filter(vi => itemOf(s, vi.itemId)?.active !== false && (!q || `${itemOf(s, vi.itemId)?.name ?? ''} ${vi.theirName ?? ''}`.toLowerCase().includes(q.toLowerCase()) || qty[stockKey(vi.itemId, vi.brand)] > 0)).map(vi => {
               const cheaper = offersFor(s, vi.itemId).find(o => o.vendor.id !== vendor.id && sameBrand(o.brand, vi.brand) && o.price < vi.price);
               const k = stockKey(vi.itemId, vi.brand);
               return (
               <tr key={k}>
-                <td>{itemOf(s, vi.itemId)?.name} <span className="mut">/{itemOf(s, vi.itemId)?.unit}</span>{vi.brand && <span className="brandtag">{vi.brand}</span>}</td>
+                <td>{itemOf(s, vi.itemId)?.name} <span className="mut">/{itemOf(s, vi.itemId)?.unit}</span>{vi.brand && <span className="brandtag">{vi.brand}</span>}{vi.theirName && <div className="mut small">Vendor calls it “{vi.theirName}”</div>}</td>
                 <td className="r">{inr(vi.price)}{cheaper && <div className="bad small">{inr(cheaper.price)} at {cheaper.vendor.name}</div>}</td>
                 <td className="r"><input className="n" type="number" min={0} step="any" inputMode="decimal" aria-label={`Quantity ${itemOf(s, vi.itemId)?.name}`} value={qty[k] ?? ''} onChange={e => setQty({ ...qty, [k]: +e.target.value })} /> <QtyHelp item={itemOf(s, vi.itemId)} onQty={q => setQty({ ...qty, [k]: q })} />{qty[k] > 0 && <div className="mut small">{otherUnit(parsePack(itemOf(s, vi.itemId)?.pack, itemOf(s, vi.itemId)?.unit ?? ''), qty[k])}</div>}</td>
                 <td className="r">{inr((qty[k] || 0) * vi.price)}</td>

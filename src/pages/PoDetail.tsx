@@ -3,7 +3,7 @@ import { actions, fetchHistory, uploadFile, useAuth, useStore } from '../store';
 import { downloadPdf, makePoPdf } from '../pdf/makePo';
 import {
   advancePaid, displayStatus, invoicesOf, isDelayed, itemName, lineName, outstanding, paidTotal, pendingQty, pendingValue, poValue,
-  receiptBalance, receiptPaid, receivedQty, receivedValue, vendorOf,
+  receiptBalance, receiptPaid, receivedQty, receivedValue, theirName, vendorOf,
 } from '../domain';
 import { Badge, Card, Empty, FileLink, Link, More, Older, PayForm, SaveButton, Stat, ask, go, run, Table, toast } from '../ui';
 import { CorrectReceipt } from './ReceiptForm';
@@ -124,7 +124,7 @@ export default function PoDetail({ id }: { id: string }) {
         <Table><table>
           <thead><tr><th>Item</th><th className="r">Price</th><th className="r">Ordered</th><th className="r">Received</th><th className="r">To come</th><th className="r">Amount</th></tr></thead>
           <tbody>{po.lines.map(l => (
-            <tr key={l.itemId + '|' + l.brand}><td>{itemName(s, l.itemId)}{l.brand && <span className="brandtag">{l.brand}</span>}</td><td className="r">{inr(l.price)}</td><td className="r">{num(l.qty)}</td>
+            <tr key={l.itemId + '|' + l.brand}><td>{itemName(s, l.itemId)}{l.brand && <span className="brandtag">{l.brand}</span>}{theirName(s, po.vendorId, l) && <div className="mut small">Vendor calls it “{theirName(s, po.vendorId, l)}”</div>}</td><td className="r">{inr(l.price)}</td><td className="r">{num(l.qty)}</td>
               <td className="r">{num(receivedQty(s, po.id, l.itemId, l.brand))}</td><td className={'r' + (sent && pendingQty(s, po, l) > 0 ? ' bad' : '')}>{num(pendingQty(s, po, l))}</td><td className="r">{inr(l.qty * l.price)}</td></tr>
           ))}<tr className="tot"><td colSpan={5} className="r">Total before tax</td><td className="r">{inr(poValue(po))}</td></tr></tbody>
         </table></Table>
